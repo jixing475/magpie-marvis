@@ -69,24 +69,105 @@ Marvis 免费账号 **一个号每天 1000 万计费 token**（`total_tokens`）
 ## 装
 
 ```bash
-magpie plugin add github:facron2004/magpie-marvis-fix
+magpie plugin add github:jixing475/magpie-marvis
 ```
 
-装完在 magpie 设置里 **供应商 → 添加 → 腾讯 Marvis**，选登录方式：
+装完在 magpie 设置里 **供应商 → 添加 → 腾讯 Marvis**，选登录方式。
 
-- **QQ 登录** / **微信登录**：自动打开一个隔离浏览器窗口，授权完窗口自己关掉，不用复制任何东西
-- **从本机 Marvis 导入**：装了 Marvis 客户端并且登录过的话，一条命令读出来
-- **QQ / 微信登录（粘贴回调地址）**：magpie 跑在**没有浏览器、没有显示**的地方（NAS 容器、Linux 服务器、
-  Docker/WSL）时用这条——授权页在你自己的浏览器里打开，登录完把地址栏那条
-  `…marvis_oauth?login_type=…&code=…&state=…` 整条粘贴回 magpie 的输入框即可
+## 登录：按平台选
 
-## 设备指纹（2026-11-17 之后必须用官方 SDK 现签）
+### macOS（推荐：从本机导入）
 
-`/v1/chat/completions` 会校验 `Ual-Access-MarvisExt.uskey` 是否按**这次请求**的
-`bus_info` 由 Beacon SDK 算出来。没有 SDK 时插件仍会塞一个随机串，但上游直接回
-`403 {"code":4100404}`。换账号、换网络、改 system 首行都过不了。
+前提：本机装了 [Marvis.app](https://www.tencent.com/) 并**登录过一次**。
 
-官方 Windows 客户端的 `win32-native`（或主程序目录）里有这 3 个 DLL，**没有** `beacon_napi.node`：
+装好插件后，直接选「**从本机 Marvis 导入（需已安装并登录）**」：
+
+1. 插件会自动从客户端里取 token，不需要你手动做任何事
+2. 首次可能弹一个「security 想要使用钥匙串」的授权框，点「**始终允许**」并输入登录密码
+3. 之后 token 30 天有效
+
+**如果第 2 步的弹窗一直不出现，或者报 `Keychain 授权超时`**：换成下面这条「粘贴 token」。
+
+### macOS 备用：粘贴 token
+
+适合 Keychain 授权失败、或者想在无 GUI 环境里登录的情况。
+
+**第 1 步：在终端里取 token**
+
+客户端把 token 存在 Chromium 的 Cookies 里，用 macOS Keychain 加密。取它需要三步
+（拿密钥 → 解 v10 cookie → 拼三段式），手动做很啰嗦。用下面这个一次性脚本：
+
+```bash
+cat > /tmp/marvis-token.py <<'PY'
+import glob, hashlib, os, re, shutil, sqlite3, subprocess, tempfile
+D = os.path.expanduser("~/Library/Application Support/com.tencent.mac.marvis")
+pw = subprocess.check_output(
+    ["security", "find-generic-password", "-s", "Marvis Safe Storage", "-w"]).strip()
+key = hashlib.pbkdf2_hmac("sha1", pw, b"saltysalt", 1003, 16).hex()
+iv = (b" " * 16).hex()
+t = tempfile.mkdtemp(); dst = os.path.join(t, "Cookies")
+shutil.copy2(os.path.join(D, "Cookies"), dst)
+con = sqlite3.connect(dst)
+rows = con.execute(
+    "select name, encrypted_value from cookies "
+    "where name in ('openid','accesstoken')").fetchall()
+def dec(enc):
+    if not enc or enc[:3] != b"v10": return ""
+    r = subprocess.run(["openssl","enc","-d","-aes-128-cbc","-K",key,"-iv",iv,"-nopad"],
+                       input=enc[3:], capture_output=True)
+    o = r.stdout; p = o[-1] if o else 0
+    if 1 <= p <= 16: o = o[:-p]
+    if len(o) > 32:
+        try: o.decode()
+        except UnicodeDecodeError: o = o[32:]
+    return o.decode("utf-8", "replace")
+c = {n: dec(e) for n, e in rows}
+# qimei36 来自 beacon 日志，必须是 36 位
+q = ""
+for f in glob.glob(os.path.expanduser("~/Library/Logs/com.tencent.mac.marvis/*beacon*.log")):
+    m = re.findall(r"qimei36\W{0,4}([0-9a-f]{36})", open(f, errors="ignore").read())
+    if m: q = m[-1]; break
+print(f"{c.get('openid','')}:{c.get('accesstoken','')}:{q}")
+PY
+python3 -I /tmp/marvis-token.py
+```
+
+输出就是 `openid:accesstoken:guid`，直接拿去粘贴。
+
+> 这一步会弹 Keychain 授权框——**在终端里能点掉**，这也是为什么要走粘贴而不是让
+> magpie 自己去读（它的 CLI 是一次性命令，弹窗还没点就超时了）。
+
+**第 2 步：粘贴**
+
+在 magpie 里选「**粘贴 token（macOS 无 Keychain 授权时用）**」，粘贴成：
+
+```text
+openid:accesstoken:guid
+```
+
+三段分别来自：
+
+| 段 | 来源 | 长度 |
+|---|---|---|
+| `openid` | 客户端 Cookies 的 `openid` | 28 位左右，`oAN...` 开头 |
+| `accesstoken` | 客户端 Cookies 的 `accesstoken` | 30 位左右，`mv_` 开头 |
+| `guid` | 客户端日志里的 `qimei36` | **必须 36 位** |
+
+⚠ **`guid` 必须是 36 位的 `qimei36` 全值，不能取前 32 位。**
+用 32 位会稳定返回 `401 4100403`，看起来像 token 过期，实际是设备标识对不上。
+
+`qimei36` 在哪：
+
+```bash
+grep -ho 'qimei36[^0-9a-f]*[0-9a-f]\{36\}' \
+  ~/Library/Logs/com.tencent.mac.marvis/*beacon*.log | head -1
+```
+
+### Windows（从本机导入）
+
+前提：装了 Marvis 客户端并登录过。选「从本机 Marvis 导入」，插件会读客户端进程内存拿 token。
+
+Windows 还需要放 3 个 DLL 到插件的 `native/` 目录：
 
 ```text
 beacon_wrapper.dll
@@ -94,20 +175,60 @@ beacon_sdk.dll
 qimei.dll
 ```
 
-把它们放到插件的 `native/`，再编译同目录的桥（与客户端版本无关，升级 DLL 不用改偏移）：
+它们在客户端安装目录的 `win32-native/`（或主程序目录）里。然后编译出票桥：
 
 ```bat
-cl /nologo /LD /O2 /W3 native\marvis_beacon_shim.c /Fe:native\beacon_shim.dll /link /MACHINE:X64
+cl /nologo /LD /O2 /W3 native\marvis_beacon_shim.c /Fe:native\beacon_shim.dll /link /MACHINE=X64
 ```
 
 `qimei36` 由 `beacon_get_qimei` 读取。这三个 DLL 是腾讯客户端的文件，不随本仓库分发。
+
+### 所有平台：浏览器登录
+
+- **QQ 登录** / **微信登录**：自动打开一个隔离浏览器窗口，授权完窗口自己关掉，不用复制任何东西
+- **QQ / 微信登录（粘贴回调地址）**：magpie 跑在**没有浏览器、没有显示**的地方（NAS 容器、
+  Linux 服务器、Docker/WSL）时用这条——授权页在你自己的浏览器里打开，登录完把地址栏那条
+  `…marvis_oauth?login_type=…&code=…&state=…` 整条粘贴回 magpie 的输入框即可
+
+⚠ 微信登录的扫码页在桌面浏览器里常报 `RC_PARAMS_INVALID`（缺微信 UA）。遇到就改用
+「粘贴回调地址」，或者直接在手机微信里打开链接。
+
+## 平台支持
+
+| 平台 | 出票 | 从本机导入 | 状态 |
+|---|---|---|---|
+| **macOS** | 客户端自带 `beacon_napi.node` | ✅ Cookies + Keychain | **完整支持** |
+| Windows | `beacon_wrapper.dll` + C 桥 | ✅ 进程内存 | 完整支持 |
+| Linux / 容器 | ❌ 无 | ❌ | 只能用浏览器登录，出票会失败 |
+
+**为什么 macOS 能原生出票**：客户端里有一个 Mach-O arm64 的 N-API 插件
+`beacon_napi.node`，导出 `init / getQimei / getUskey` 三个入口。它依赖
+`BeaconAPI_Base.framework`，但 LC_RPATH 里有 `@loader_path`——插件在运行时把
+framework 复制到 `.node` 旁边，动态链接器自己就找到了，**不需要任何 `DYLD_*`
+环境变量**。所以你只要装了客户端，插件开箱即用。
+
+## 设备指纹（2026-11-17 之后必须用官方 SDK 现签）
+
+`/v1/chat/completions` 会校验 `Ual-Access-MarvisExt.uskey` 是否按**这次请求**的
+`bus_info` 由 Beacon SDK 算出来。没有 SDK 时插件仍会塞一个随机串，但上游直接回
+`403 {"code":4100404}`。换账号、换网络、改 system 首行都过不了。
+
+## 排障
+
+| 现象 | 原因 | 怎么办 |
+|---|---|---|
+| `403 4100404` | uskey 出票不对 | 检查 `native/` 里有 `.node` + `.framework` |
+| `401 4100403` | token 过期 **或** guid 位数错 | 先量 guid 长度（必须 36），再重新登录 |
+| `Keychain 授权超时` | 弹窗没点 | 在终端里跑，勾「始终允许」 |
+| `RC_PARAMS_INVALID` | 微信登录缺 UA | 改用「粘贴回调地址」或手机微信打开 |
+| 卡片不显示额度 | `/v3/marvis_get_wallet` 失败 | 看 `magpie accounts marvis` |
 
 ## 已知边界
 
 - **非官方**：Marvis 随时可能改协议。改了就提 issue。
 - **登录态 30 天**：`refresh` 会**成对轮换** token，旧的立刻失效。插件已经串行化了刷新
   （同账号同时只允许一次），但如果你在 Marvis 客户端里也登录同一个号，两边会互相打掉。
-- **跨平台**：不需要任何 Windows 二进制，「从本机 Marvis 导入」这条登录路仅在 Windows 可用。
+- **一个 qimei36 只能一处用**：插件在跑的时候别在 Marvis 客户端里聊天，两边会抢同一份登录态。
 - **`/v1/chat/completions` 不需要 UAL 签名**：那是 `/v3/*` 业务接口的事。把签名头加到模型
   网关上会从 `403 风控` 变成 `401 登录态过期`。
 
