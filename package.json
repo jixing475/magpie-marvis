@@ -1,7 +1,7 @@
 {
-  "name": "magpie-marvis",
-  "version": "0.2.58",
-  "description": "magpie / OpenCode provider plugin for Tencent Marvis: its DeepSeek V4 Pro/Flash, Claude Opus/Sonnet 4.6, GPT-5.4, Hy3 and HY Vision models through the Marvis model gateway — no API key to paste, sign in with QQ or WeChat.",
+  "name": "@jixing475/magpie-marvis",
+  "version": "0.3.0",
+  "description": "腾讯 Marvis → magpie / OpenCode 供应商插件：Claude Opus/Sonnet 4.6、DeepSeek V4 Pro/Flash、GPT-5.4、Hy3、HY Vision。macOS 原生出票，不用粘贴 API key，QQ / 微信登录。",
   "type": "module",
   "main": "./index.mjs",
   "exports": "./index.mjs",
@@ -38,7 +38,10 @@
     "provider",
     "marvis",
     "tencent",
-    "deepseek"
+    "deepseek",
+    "macos",
+    "beacon",
+    "native"
   ],
   "license": "MIT",
   "engines": {
@@ -74,17 +77,21 @@
   },
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/facron2004/magpie-marvis-fix.git"
+    "url": "git+https://github.com/jixing475/magpie-marvis.git"
   },
   "bugs": {
-    "url": "https://github.com/facron2004/magpie-marvis-fix/issues"
+    "url": "https://github.com/jixing475/magpie-marvis/issues"
   },
-  "homepage": "https://github.com/facron2004/magpie-marvis-fix#readme",
+  "homepage": "https://github.com/jixing475/magpie-marvis#readme",
   "optionsExample": {
     "_说明": "首行兜底：被上游内容过滤拦下时，把 system 首行换成不含任何 agent 产品名的句子重试一次。mode=off 只走内置白名单；blocked（默认）只在被拦后兜底；always 每个请求都换成 text。text 留空 = 内置兜底句 You are a helpful assistant.",
     "firstLine": {
       "mode": "blocked",
       "text": ""
     }
+  },
+  "publishConfig": {
+    "access": "public",
+    "registry": "https://registry.npmjs.org"
   }
 }

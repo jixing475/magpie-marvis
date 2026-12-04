@@ -3,6 +3,25 @@
 > 每个版本一节，**一条一行**，说用户能感知的变化。
 > 格式与规矩见 [UPDATING.md](./UPDATING.md)。
 
+## 0.3.0 — 2026-12-04
+
+**加（macOS 原生出票，不再需要中转网关）**
+
+- 客户端自带 `beacon_napi.node`（Mach-O arm64），导出 `init / getQimei / getUskey`。它的 LC_RPATH 含
+  `@loader_path`，所以把 `BeaconAPI_Base.framework` 复制到 `.node` 旁边就能被动态链接器找到，
+  **不需要任何 `DYLD_*` 环境变量**
+- 新增 `src/marvis/beacon-mac.mjs`：运行时从客户端复制 `.node` + framework 到插件 `native/`，按请求现签
+- 新增 `src/marvis/desktop-mac.mjs`：「从本机导入」支持 macOS —— 解 Chromium v10 cookie（Keychain
+  取密钥）拿到 openid / accesstoken，guid 取日志里的 36 位 qimei36
+- 新增「粘贴 token」登录方式（`openid:accesstoken:guid`），供 Keychain 授权拿不到时兜底
+- `protocol.mjs` 的 `osVersion` / `clientPlatform` 跟随真实系统，不再硬编码 Windows
+- 平台支持表：macOS **完整支持**；Linux/容器仍只能浏览器登录
+
+**改（包名与分发）**
+
+- npm 包名改为 `@jixing475/magpie-marvis`，`publishConfig.access = public`
+- README 按平台重写安装与排障
+
 ## 0.2.58 — 2026-11-22
 
 **修（`/v1/chat/completions` 持续 4100404：随机 uskey 不再被上游接受）**

@@ -68,11 +68,23 @@ Marvis 免费账号 **一个号每天 1000 万计费 token**（`total_tokens`）
 
 ## 装
 
+从 npm 装（推荐，能自动更新）：
+
+```bash
+magpie plugin add @jixing475/magpie-marvis
+```
+
+从 GitHub 装（等同，但 magpie 拉的是仓库快照）：
+
 ```bash
 magpie plugin add github:jixing475/magpie-marvis
 ```
 
 装完在 magpie 设置里 **供应商 → 添加 → 腾讯 Marvis**，选登录方式。
+
+> 两种来源**只能装一个**。两个都装会互相抢 `marvis` 这个 provider 的签名权，
+> magpie 会提示 `also signed in to by …`。卸掉多余的那份：
+> `magpie plugin rm github:jixing475/magpie-marvis`
 
 ## 登录：按平台选
 
