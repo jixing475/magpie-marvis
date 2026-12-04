@@ -54,16 +54,20 @@ export function requestIdentity(acct, opts = {}) {
 export async function marvisExt(acct, identity) {
   const uskey = await uskeyOf(acct, identity)
   const qimei = qimei36()
+  // 设备形态跟随真实系统：在 Mac 上用 Windows 的身份反而更容易被关联判定
+  const onMac = process.platform === "darwin"
   return JSON.stringify({
     ...(qimei ? { qimei36: qimei } : {}),
-    osVersion: process.env.MARVIS_OS_VERSION || "Windows-10-10.0.26100",
+    osVersion:
+      process.env.MARVIS_OS_VERSION ||
+      (onMac ? "Mac OS X 15.5" : "Windows-10-10.0.26100"),
     guid: acct.guid ?? "",
     uskey,
     nonce: identity.nonce,
     reqScene: 1,
     taskType: "user",
     clientVersion: acct.clientVersion || process.env.MARVIS_CLIENT_VERSION || "1.60.3400.795",
-    clientPlatform: "Windows",
+    clientPlatform: process.env.MARVIS_CLIENT_PLATFORM || (onMac ? "Mac" : "Windows"),
     clientPlatformVersion: process.env.MARVIS_CLIENT_PLATFORM_VERSION || "1.60.3400.35",
     isIoa: false,
   })

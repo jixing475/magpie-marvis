@@ -25,8 +25,17 @@ import { join } from "node:path"
 import { deviceGuid } from "./login.mjs"
 import { WX_TTL_MS, ttlFor } from "./expiry.mjs"
 
-/** 探查本机是否有 Marvis 客户端在跑 */
+/** 探查本机是否有可导入的 Marvis 客户端 */
 export async function desktopAvailable() {
+  // macOS：只要 Cookies 库在就行，不要求客户端在跑
+  if (process.platform === "darwin") {
+    try {
+      const { macDesktopAvailable } = await import("./desktop-mac.mjs")
+      return await macDesktopAvailable()
+    } catch {
+      return false
+    }
+  }
   try {
     return findPids().length > 0
   } catch {
@@ -163,8 +172,13 @@ function ps1(pid) {
  * 优先用 1（字段最全，带 logintype 和到期时刻）。
  */
 export async function importFromDesktop() {
+  // macOS 走 Cookies + Keychain，不读内存（见 desktop-mac.mjs）
+  if (process.platform === "darwin") {
+    const { importFromMacDesktop } = await import("./desktop-mac.mjs")
+    return importFromMacDesktop()
+  }
   if (process.platform !== "win32") {
-    throw new Error("「从本机导入」只支持 Windows。请改用 QQ / 微信 登录。")
+    throw new Error("「从本机导入」只支持 Windows 与 macOS。请改用 QQ / 微信 登录。")
   }
   const pids = findPids()
   if (!pids.length) {

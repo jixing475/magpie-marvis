@@ -21,3 +21,6 @@ native/*.obj
 native/qimei36.txt
 native/qimei.txt
 native/wx-appid
+# macOS：客户端自带的 framework，由 beacon-mac.mjs 在运行时复制进来，不进仓库
+native/*.framework
+native/*.dylib

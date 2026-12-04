@@ -7,9 +7,10 @@
 // 由 Beacon SDK 现签。随机串第一次就会 4100404。
 //
 // 出票顺序：
-//   1. native/beacon_shim.dll + beacon_wrapper.dll（官方 Windows 客户端只有 DLL，没有 napi）
-//   2. native/beacon_napi.node（旧的 Node 插件形态，可选）
-//   3. 随机串（没有 SDK 时的兜底；线上会被 4100404）
+//   1. macOS：复用客户端自带的 beacon_napi.node（见 beacon-mac.mjs，无需 C 桥）
+//   2. native/beacon_shim.dll + beacon_wrapper.dll（官方 Windows 客户端只有 DLL，没有 napi）
+//   3. native/beacon_napi.node（旧的 Node 插件形态，可选）
+//   4. 随机串（没有 SDK 时的兜底；线上会被 4100404）
 //
 // DLL 不随仓库分发。桥的源码在 native/marvis_beacon_shim.c。
 //
@@ -22,6 +23,14 @@ import { existsSync } from "node:fs"
 import { dirname, join } from "node:path"
 import { fileURLToPath } from "node:url"
 import { shimAvailable, shimInit, shimQimei, shimUskey } from "./beacon-shim.mjs"
+import {
+  macAvailable,
+  macErrorText,
+  macInit,
+  macNativeDir,
+  macQimei,
+  macUskey,
+} from "./beacon-mac.mjs"
 
 /** 与 beacon_shim 初始化用的 appKey / 版本。可用环境变量覆盖。 */
 const SHIM_APP_KEY = process.env.MARVIS_QIMEI_APPKEY || "0WIN06Y06DKV1IUQ"
@@ -77,6 +86,14 @@ export async function uskeyOf(acct = {}, identity = {}) {
   const busInfo = typeof acct === "string" ? "" : String(identity?.busInfo || "")
   const businessId = typeof acct === "string" ? acct : "marvis"
 
+  // macOS：客户端自带 N-API 插件，不需要 C 桥，也不需要环境变量
+  if (busInfo && process.platform === "darwin" && macAvailable()) {
+    if (await macInit(SHIM_APP_KEY, SHIM_APP_VERSION)) {
+      const ticket = macUskey(busInfo, businessId)
+      if (ticket) return ticket
+    }
+  }
+
   if (busInfo && (await shimInit(SHIM_APP_KEY, SHIM_APP_VERSION))) {
     const ticket = shimUskey(busInfo)
     if (ticket) return ticket
@@ -116,6 +133,10 @@ export function syntheticUskey() {
  * @returns {string} 真值或空串
  */
 export function qimei36() {
+  if (process.platform === "darwin" && macAvailable()) {
+    const fromMac = macQimei()
+    if (fromMac) return fromMac
+  }
   const fromShim = shimQimei()
   if (fromShim) return fromShim
   const b = tryBeacon()
@@ -129,12 +150,19 @@ export function qimei36() {
 
 /** 当前是否在用 SDK 签指纹（诊断用） */
 export function usingNativeFingerprint() {
+  if (process.platform === "darwin" && macAvailable() && macQimei()) return true
   return shimAvailable() || tryBeacon() !== null
 }
 
 /** 给用户看的说明 */
 export function fingerprintHint() {
-  return usingNativeFingerprint()
-    ? "使用 native/ 里的 Beacon SDK 现签设备指纹"
-    : "本地生成设备指纹（无需 native/ 目录）"
+  if (usingNativeFingerprint()) {
+    return process.platform === "darwin"
+      ? `使用 Marvis 客户端自带的 Beacon SDK 现签设备指纹（${macNativeDir()}）`
+      : "使用 native/ 里的 Beacon SDK 现签设备指纹"
+  }
+  if (process.platform === "darwin") {
+    return `没找到可用的 Marvis 客户端出票组件：${macErrorText() || "未安装 Marvis.app"}`
+  }
+  return "本地生成设备指纹（无需 native/ 目录）"
 }
