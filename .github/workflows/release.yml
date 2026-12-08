@@ -134,6 +134,12 @@ jobs:
           node-version: 22
           registry-url: https://registry.npmjs.org
           package-manager-cache: false
+      # Trusted Publishing（OIDC）要求 npm CLI ≥ 11.5.1；Node 22 自带的 npm 通常更旧。
+      - name: npm 版本要支持 Trusted Publishing
+        run: |
+          set -euo pipefail
+          npm install -g npm@latest
+          npm --version
       - name: Publish
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
@@ -148,9 +154,12 @@ jobs:
             echo "::warning title=npm 版本已存在::$NPM_NAME@$VERSION 已在 npm；跳过重复发布"
             exit 0
           fi
-          if [ -z "$NODE_AUTH_TOKEN" ]; then
-            echo "::error title=NPM_TOKEN 未配置::在仓库 Settings → Secrets and variables → Actions 加 NPM_TOKEN；没有它 npm 步骤不能假装成功"
-            echo "✗ 缺少 NPM_TOKEN：npm 发布门禁失败（不是跳过）" >&2
+          # 认证优先级：npm 在 id-token: write 下会先走 OIDC（ACTIONS_ID_TOKEN_REQUEST_URL 存在），
+          # 没有 Trusted Publisher 配置时再退回 NPM_TOKEN。两者都没有才失败 ——
+          # 不要因为没配 token 就把 OIDC 发布挡掉。
+          if [ -z "$NODE_AUTH_TOKEN" ] && [ -z "$ACTIONS_ID_TOKEN_REQUEST_URL" ]; then
+            echo "::error title=发布认证缺失::在 npmjs 配 Trusted Publisher（workflow: release.yml），或在仓库加 NPM_TOKEN"
+            echo "✗ 没有 OIDC 也没有 NPM_TOKEN：npm 发布门禁失败（不是跳过）" >&2
             exit 1
           fi
           set +e
