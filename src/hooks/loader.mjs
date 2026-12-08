@@ -32,6 +32,22 @@ const RISK_BLOCK = /4100404|风控拦截/
 const AUTH_EXPIRED = /4100403|登录态过期|未登录/
 
 /**
+ * 上下文超限：`3000100` / `max input token error`。
+ *
+ * 实测（2026-12-08，Claude Code SDK）：`main-auto` 在**带工具**时，prompt + max_tokens
+ * 超过约 128k 就报这个；同一请求（133 工具 ≈ 101k tokens + 35.5k 字符 system + 32k
+ * max_tokens）换 `deepseek-v4-pro-external` 槽位直接 200。不带工具时 main-auto 能吃到
+ * 190k tokens，所以这是工具场景下的槽位限制，不是账号或插件参数问题。
+ */
+const CONTEXT_LIMIT = /3000100|max input token/i
+
+/**
+ * 主槽位吃不下时的第二落点：`deepseek-v4-pro-external`（卡片上的 `-antidowngrade`）。
+ * 只换模型槽位重发一次，不改调用方给的其他任何参数。
+ */
+const LARGE_CONTEXT_MODEL = "deepseek-v4-pro-external"
+
+/**
  * Marvis 的内容过滤拦的是「**system 首行 + 词对 + 单个空格**」（issue #22 / #26）。
  *
  * 2026-11-15 首次定位 + 2026-11-16 复测（直打上游，只换 system prompt 第一句）：
@@ -455,6 +471,30 @@ export function loaderHook(input, options = {}) {
           }
         }
 
+        /**
+         * 上下文超限兜底：把 `main-auto` 换成 `deepseek-v4-pro-external` **重试一次**。
+         *
+         * 只在这两个条件同时成立时走：上游回 3000100、请求模型归一后就是 `main-auto`。
+         * 其他模型不动（用户明确选的槽位不该被偷偷换掉），重试失败也把原始 400 交回去。
+         * body 从**改写后的**字符串重建，工具 schema 归一与首行替换都带上。
+         */
+        const retryWithLargerContext = async () => {
+          if (typeof body !== "string") return null
+          let json
+          try {
+            json = JSON.parse(body)
+          } catch {
+            return null
+          }
+          if (canonicalModelId(json?.model) !== DEFAULT_MODEL) return null
+          try {
+            const retry = await callUpstream(JSON.stringify({ ...json, model: LARGE_CONTEXT_MODEL }))
+            return retry.ok ? normalizeStreaming(retry) : null
+          } catch {
+            return null
+          }
+        }
+
         // ⚠ 旧路由里模型 ID 是数组下标 `"0"…"7"`，上游只认槽位名。
         //   在这里做一次归一，旧路由不改配置也能继续用。
         let body = init?.body
@@ -562,6 +602,12 @@ export function loaderHook(input, options = {}) {
               + "没有这套 DLL 时插件只能发随机 uskey，上游会一直返回 4100404，重试没用，换账号没用。"
               + `原始返回：${text.slice(0, 300)}`,
           )
+        }
+        // 主槽位上下文不够（工具场景 ≈128k）：换 antidowngrade 槽位重发一次。
+        // 必须在 MODEL_ISSUE / 通用透传之前 —— 后面两者都会把 400 直接交给调用方。
+        if (response.status === 400 && CONTEXT_LIMIT.test(text)) {
+          const retried = await retryWithLargerContext()
+          if (retried) return retried
         }
         if (MODEL_ISSUE.test(text) || response.status === 404) {
           // 模型级错误 → 404，只搁置这个模型，不打死账号（AGENTS 坑 6）
