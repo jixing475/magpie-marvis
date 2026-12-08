@@ -19,6 +19,10 @@ import assert from "node:assert/strict"
 import { methods } from "../src/hooks/methods.mjs"
 import { pastedInputOf } from "../src/marvis/login.mjs"
 
+// 这些用例只锁授权页的形状，不需要真实的微信开放平台 appid。
+// CI 的 runner 上没有 native/wx-appid，给一个占位值，别让两个形状用例红。
+process.env.MARVIS_WX_APP_ID ??= "wx-ci-test-appid"
+
 const CODE = "A1B2C3D4E5F6A1B2C3D4E5F6A1B2C3D4"
 const OAUTH_PATH = "/marvis_client_login/marvis_oauth"
 

@@ -821,3 +821,54 @@ test("text 留空 / 选项形状不对 → 用内置兜底句，绝不让请求�
     }
   }
 })
+
+// ─────────────────────────────────────────────────────────────
+// ③ main-auto 上下文超限（3000100）→ 换 antidowngrade 槽位重试一次
+//    现场：BaoCut 会话 133 工具（≈101k tokens）+ 35.5k 字符 system + max_tokens 32000，
+//    main-auto 在带工具时约 128k 就报 max input token error。
+// ─────────────────────────────────────────────────────────────
+
+const CONTEXT_LIMIT_ERROR = { code: 3000100, msg: "max input token error" }
+
+test("main-auto 回 3000100 → 用 deepseek-v4-pro-external 重试一次，返回 200", async () => {
+  let n = 0
+  const s = stubFetch(() => {
+    n += 1
+    return n === 1 ? upstreamError(400, CONTEXT_LIMIT_ERROR) : upstreamOk()
+  })
+  try {
+    const req = requestFor("deepseek-v4-1-flash-261017")
+    const res = await (await loaderOf()).fetch(req.url, req.init)
+    assert.equal(res.status, 200, "超限后必须由大上下文槽位接住")
+    assert.equal(s.calls.length, 2, "只重试一次")
+    assert.equal(JSON.parse(s.calls[0].init.body).model, "main-auto")
+    assert.equal(JSON.parse(s.calls[1].init.body).model, "deepseek-v4-pro-external")
+  } finally {
+    s.restore()
+  }
+})
+
+test("非 main-auto 槽位回 3000100 → 不换模型，原样透出 400", async () => {
+  const s = stubFetch(() => upstreamError(400, CONTEXT_LIMIT_ERROR))
+  try {
+    const req = requestFor("hy3-preview-agent")
+    const res = await (await loaderOf()).fetch(req.url, req.init)
+    assert.equal(res.status, 400)
+    assert.equal(s.calls.length, 1, "用户明确选的槽位不能被偷偷换掉")
+  } finally {
+    s.restore()
+  }
+})
+
+test("重试仍失败 → 把原始 400 交回，不掩盖错误", async () => {
+  const s = stubFetch(() => upstreamError(400, CONTEXT_LIMIT_ERROR))
+  try {
+    const req = requestFor("deepseek-v4-1-flash-261017")
+    const res = await (await loaderOf()).fetch(req.url, req.init)
+    assert.equal(res.status, 400)
+    assert.equal(s.calls.length, 2, "重试一次后放弃")
+    assert.match(await res.text(), /max input token error/)
+  } finally {
+    s.restore()
+  }
+})
