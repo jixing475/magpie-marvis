@@ -3,6 +3,16 @@
 > 每个版本一节，**一条一行**，说用户能感知的变化。
 > 格式与规矩见 [UPDATING.md](./UPDATING.md)。
 
+## 0.3.3 — 2026-12-08
+
+**修（Marvis 工具正则与主槽位上下文超限）**
+
+- 工具 schema 的 `pattern` 含 `\p{…}` / `\P{…}` 时不再原样发给上游（`main-auto` 会 400 `invalid parameter` 3000101）；其余字段与 ASCII 正则一个字节不动
+- `main-auto` 回 `max input token error`（3000100）时自动换 `deepseek-v4-pro-external` 重试一次（带 100+ 工具时主槽位约 128k 上限）
+- `normalizeTools()` 同时覆盖 chat / responses / anthropic 三种工具形状，Anthropic 的 `input_schema` 也会被归一
+- npm 发布脚本与 registry 条目改回 `@jixing475/magpie-marvis`（旧值会把新版本发到未加 scope 的 `magpie-marvis`）
+- CI 上微信手动登录的形状用例使用占位 appid，不再因 runner 没有 `native/wx-appid` 变红
+
 ## 0.3.2 — 2026-12-04
 
 **修（0.3.0 的 npm 包里 README 是发布前的旧版）**
