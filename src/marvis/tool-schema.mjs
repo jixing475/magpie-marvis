@@ -12,6 +12,12 @@
 // `-antidowngrade`（deepseek-v4-pro-external）/ `hy3` / workbuddy 也都是 200。
 // pattern 只是给模型和客户端的提示，不参与真正校验，删掉比让整轮请求失败划算。
 //
+// 第三类 3000101（2026-12-12 实测，zcode 约 44 个工具）：清洗只覆盖 `properties`
+// 等常见容器，藏在 `$defs` 里的 `\p{…}` pattern 会原样发给上游，同样整轮 400。
+// 递归必须覆盖所有能装 schema 的关键字：`$defs` / `definitions` / `dependentSchemas`
+// 是「名字 → schema」映射，`contains` / `propertyNames` / `unevaluatedProperties` /
+// `unevaluatedItems` 是单个 schema。
+//
 // 只补缺失的 `type`、只删上游不认的 `pattern`，不动 `properties` / `required` /
 // `additionalProperties` 与其余正则。
 
@@ -48,7 +54,9 @@ export function withObjectType(schema) {
     changed = true
   }
 
-  for (const key of ["properties", "patternProperties"]) {
+  // 「名字 → schema」的映射：逐个值递归。`$defs` / `definitions` /
+  // `dependentSchemas` 里的对象同样可能缺 `type` 或带 `\p{…}` pattern。
+  for (const key of ["properties", "patternProperties", "$defs", "definitions", "dependentSchemas"]) {
     const map = out[key]
     if (!map || typeof map !== "object" || Array.isArray(map)) continue
     /** @type {Record<string, any>} */
@@ -65,7 +73,19 @@ export function withObjectType(schema) {
     }
   }
 
-  for (const key of ["items", "additionalProperties", "not", "if", "then", "else"]) {
+  // 单个 schema 的关键字：`items` 在 draft-04 是数组，交给上面的数组分支。
+  for (const key of [
+    "items",
+    "additionalProperties",
+    "not",
+    "if",
+    "then",
+    "else",
+    "contains",
+    "propertyNames",
+    "unevaluatedProperties",
+    "unevaluatedItems",
+  ]) {
     if (out[key] && typeof out[key] === "object") {
       const y = withObjectType(out[key])
       if (y !== out[key]) {
