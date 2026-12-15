@@ -3,6 +3,17 @@
 > 每个版本一节，**一条一行**，说用户能感知的变化。
 > 格式与规矩见 [UPDATING.md](./UPDATING.md)。
 
+## 0.3.4 — 2026-12-15
+
+**修（Marvis 1.60.38.x 客户端「从本机导入」失效）**
+
+- 新版客户端把内存里的登录态拆成 `key" value`（键后是引号+空格、没有冒号），openid 键叫 `login_openid`；原来的扫描器只找 `openid=…;` + `accesstoken=…;` 整串，于是一直报「读到了进程但里面没有登录态」
+- `parseLoginState()` 增加新形状解析：openid / token / refresh / guid / 登录方式 / 到期时间都从同一份内存取，guid 取内存里那份（不被注册表派生值替换）
+- 内存扫描器改为单遍多关键字：一次遍历同时收 `accesstoken=` / `accessToken` / `login_openid` / `openid=` / `login_type` / `logintype=` 命中的区段，不再按关键字反复扫全内存
+- 到期时间正则只吃横向空白 + 显式 `:`/`=`，避免 `"expireTime":` 没值时跨行吃到别处数字
+- 修正旧 cookie 形状里 guid 正则的 `\b` 词边界（此前源码里是一个字面退格字节，导致 `guid=<hex>` 取不到、回退成注册表派生值而串号）
+- 新增 `tests/desktop-import.test.mjs`：新形状、微信登录、到期兜底与旧两种形状不回归
+
 ## 0.3.3 — 2026-12-08
 
 **修（Marvis 工具正则与主槽位上下文超限）**
