@@ -115,12 +115,13 @@ public class MarvisMemScan
         }
     }
 
-    // Scan committed readable regions for needle, append every hit region.
-    public static string Scan(int pid, string needle)
+    // Scan committed readable regions once; append a region if it contains any needle.
+    public static string Scan(int pid, string needlesCsv)
     {
         IntPtr h = OpenProcess(0x0410, false, pid);
         if (h == IntPtr.Zero) return string.Empty;
 
+        string[] needles = needlesCsv.Split(',');
         StringBuilder sb = new StringBuilder();
         long addr = 0;
         MBI mbi = new MBI();
@@ -136,7 +137,14 @@ public class MarvisMemScan
                 if (ReadProcessMemory(h, new IntPtr(addr), buf, (int)size, out read))
                 {
                     string s = Encoding.UTF8.GetString(buf, 0, (int)read);
-                    if (s.IndexOf(needle, StringComparison.Ordinal) >= 0) sb.Append(s);
+                    foreach (string nd in needles)
+                    {
+                        if (nd.Length > 0 && s.IndexOf(nd, StringComparison.Ordinal) >= 0)
+                        {
+                            sb.Append(s);
+                            break;
+                        }
+                    }
                 }
             }
             addr += size;
@@ -155,8 +163,7 @@ function ps1(pid) {
     // -Path implies the language from the extension; do NOT also pass -Language
     // (different parameter sets -> AmbiguousParameterSet).
     "Add-Type -Path (Join-Path $PSScriptRoot 'Scan.cs')",
-    `$text = [MarvisMemScan]::Scan(${pid}, 'accesstoken=')`,
-    `if ([string]::IsNullOrEmpty($text)) { $text = [MarvisMemScan]::Scan(${pid}, 'accessToken') }`,
+    `$text = [MarvisMemScan]::Scan(${pid}, 'accesstoken=,accessToken,login_openid,openid=,login_type,logintype=')`,
     "$b = [System.Text.Encoding]::UTF8.GetBytes($text)",
     "[Console]::Out.Write([Convert]::ToBase64String($b))",
     "",
@@ -236,7 +243,7 @@ export function parseLoginState(text) {
   let m = cookie.exec(text)
   if (m) {
     const expire = /access_token_expire_time=(\d{10})/.exec(text)
-    const memGuid = /guid=([0-9a-fA-F]{32})/.exec(text)
+    const memGuid = /\bguid=([0-9a-fA-F]{32})/.exec(text)
     return {
       openid: m[1],
       accessToken: m[2],
@@ -267,6 +274,27 @@ export function parseLoginState(text) {
       // 形态 2 读不到 logintype —— 保守按最短 TTL（微信 2 小时），
       // 第一次续期就会用上游真实的 expires_in 修正
       expiresAt: Date.now() + WX_TTL_MS,
+    }
+  }
+  // 形态 3：Marvis 1.60.38.x —— `login_openid" <hex>" ... "accessToken":"mv_..."`。
+  //   新版客户端把 cookie 结构拆成 `key" value`（键后是引号+空格，没有冒号），
+  //   openid 键叫 `login_openid`。token 值本身仍是同一套 mv_ / 9E...。
+  const openid3 = /(?:login_)?openid[" \t]+[:"]?[ \t]*"?([0-9A-Fa-f]{16,64})/.exec(text)
+  const at3 = /(?:accessToken|accesstoken)[" \t]*[:=]?[ \t]*"?((?:mv_)?[A-Za-z0-9._-]{10,})/.exec(text)
+  if (openid3 && at3) {
+    const rt3 = /(?:refreshToken|refreshtoken)[" \t]*[:=]?[ \t]*"?([0-9A-Fa-f]{16,})/.exec(text)
+    const guid3 = /(?:guid|svid)[" \t]*[:=]?[ \t]*"?([0-9a-fA-F]{32})/.exec(text)
+    const lt3 = /(?:login_type|logintype)[" \t]*[:=]?[ \t]*"?((?:QC|WX|WXAPP))/i.exec(text)
+    // 只吃横向空白 + 必须有 :/=，否则 `"expireTime":` 没值时跨行吃到别处的数字
+    const exp3 = /(?:expireTime|access_token_expire_time)"?[ \t]*[:=][ \t]*"?(\d{10})/.exec(text)
+    const isWx = /^WX/i.test(lt3?.[1] ?? "")
+    return {
+      openid: openid3[1],
+      accessToken: at3[1],
+      refreshToken: rt3?.[1],
+      loginType: isWx ? "2" : "1",
+      guid: guid3 ? guid3[1].toLowerCase() : guid,
+      expiresAt: exp3 ? Number(exp3[1]) * 1000 : Date.now() + ttlFor(isWx ? "2" : "1"),
     }
   }
   return null
