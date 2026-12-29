@@ -16,11 +16,15 @@
 //
 // 全部离线：mock 掉 globalThis.fetch，不需要真实凭据、不碰真实上游。
 
-import test from "node:test"
+import test, { afterEach } from "node:test"
 import assert from "node:assert/strict"
 
-import { loaderHook, DEFAULT_MODEL } from "../src/hooks/loader.mjs"
+import { loaderHook, DEFAULT_MODEL, withSystemFoldedIntoUser, resetFoldSystemWindow } from "../src/hooks/loader.mjs"
 import { DISPLAY_BY_SLOT, MODEL_ALIASES } from "../src/context.mjs"
+
+afterEach(() => {
+  resetFoldSystemWindow()
+})
 
 const CHAT_URL = "https://yybadaccess.3g.qq.com/v1/chat/completions"
 
@@ -563,26 +567,38 @@ test("身份句不在 system 首行（第 2 行 / user 角色）→ 一个字节
 //   mode=always  每个请求都把首行换成 text
 // ─────────────────────────────────────────────────────────────
 
-test("默认 blocked：403 后换兜底首行重试一次，第二次仍 403 才报 content_filtered", async () => {
+test("默认 blocked：403 后先换兜底首行，仍 403 再折叠 system 进首条 user，三次均失败才报 content_filtered", async () => {
   const s = stubFetch(() => upstreamError(403, { code: 403, msg: "非法请求", type: "permission_error" }))
   try {
     const req = requestFor("deepseek-v4-1-flash-261017")
     const body = JSON.parse(req.init.body)
+    const sys = "You are Claude Code, Anthropic's official CLI for Claude.\nExtra line stays."
     body.messages = [
-      { role: "system", content: "You are Claude Code, Anthropic's official CLI for Claude.\nExtra line stays." },
+      { role: "system", content: sys },
       ...body.messages,
     ]
     req.init.body = JSON.stringify(body)
     const res = await (await loaderOf()).fetch(req.url, req.init)
-    assert.equal(s.calls.length, 2, "被拦之后要重试一次（一次原样、一次兜底）")
-    const retried = JSON.parse(s.calls[1].init.body)
+    assert.equal(s.calls.length, 3, "原样一次、首行兜底一次、折叠 system 一次")
+    const firstRetry = JSON.parse(s.calls[1].init.body)
     assert.equal(
-      retried.messages[0].content,
+      firstRetry.messages[0].content,
       "You are Marvis, Tencent's AI assistant.\nExtra line stays.",
-      "兜底句不含任何 agent 产品名；第二行原样保留",
+      "一级兜底句不含任何 agent 产品名；第二行原样保留",
+    )
+    const secondRetry = JSON.parse(s.calls[2].init.body)
+    assert.equal(
+      secondRetry.messages.some((m) => m.role === "system" || m.role === "developer"),
+      false,
+      "二级兜底必须移除 system/developer 消息",
+    )
+    assert.equal(
+      secondRetry.messages[0].content,
+      `<system>\n${sys}\n</system>\n\n${body.messages[1].content}`,
+      "二级兜底把原始完整 system 折叠进首条 user 头部",
     )
     assert.equal(res.status, 403)
-    assert.equal((await res.json()).error.code, "content_filtered", "两次都被拦时才给诊断")
+    assert.equal((await res.json()).error.code, "content_filtered", "全部兜底均被拦时才给诊断")
   } finally {
     s.restore()
   }
@@ -628,16 +644,32 @@ test("200 时任何身份句都不改写（插件不再猜等价句）", async (
   }
 })
 
-test("403 时首行已经是用户那句 → 不重试（只打一次）", async () => {
+test("403 时首行已经是用户那句 → 跳过首行替换，直接走二级折叠兜底（打两次）", async () => {
   const s = stubFetch(() => upstreamError(403, { code: 403, msg: "非法请求", type: "permission_error" }))
   try {
     const req = requestFor("deepseek-v4-1-flash-261017")
     const body = JSON.parse(req.init.body)
-    body.messages = [{ role: "system", content: "You are Marvis, Tencent's AI assistant." }, ...body.messages]
+    const sys = "You are Marvis, Tencent's AI assistant."
+    body.messages = [{ role: "system", content: sys }, ...body.messages]
     req.init.body = JSON.stringify(body)
     const res = await (await loaderOf()).fetch(req.url, req.init)
     assert.equal(res.status, 403)
-    assert.equal(s.calls.length, 1, "首行已经是那句了，重试也一样被拦，不再白打一次")
+    assert.equal(s.calls.length, 2, "跳过重复的首行替换，只执行一次折叠兜底")
+    const second = JSON.parse(s.calls[1].init.body)
+    assert.equal(second.messages.some((m) => m.role === "system"), false)
+    assert.ok(second.messages[0].content.startsWith(`<system>\n${sys}\n</system>\n\n`))
+  } finally {
+    s.restore()
+  }
+})
+
+test("403 时请求无 system / developer / instructions → 不重试（只打一次）", async () => {
+  const s = stubFetch(() => upstreamError(403, { code: 403, msg: "非法请求", type: "permission_error" }))
+  try {
+    const req = requestFor("deepseek-v4-1-flash-261017")
+    const res = await (await loaderOf()).fetch(req.url, req.init)
+    assert.equal(res.status, 403)
+    assert.equal(s.calls.length, 1, "没有任何可折叠或替换的 system 内容，不再白打")
   } finally {
     s.restore()
   }
@@ -871,4 +903,161 @@ test("重试仍失败 → 把原始 400 交回，不掩盖错误", async () => {
   } finally {
     s.restore()
   }
+})
+
+// ─────────────────────────────────────────────────────────────
+// 二级兜底：403 无差别拦截非空 system/developer 时折叠进首条 user + 30m 自适应窗口
+// ─────────────────────────────────────────────────────────────
+
+test("二级折叠兜底成功返回 200：按顺序合并 system 和 developer 到首条 user", async () => {
+  let n = 0
+  const s = stubFetch(() => {
+    n += 1
+    return n < 3
+      ? upstreamError(403, { code: 403, msg: "非法请求", type: "permission_error" })
+      : upstreamOk()
+  })
+  try {
+    const req = requestFor("deepseek-v4-1-flash-261017")
+    const body = JSON.parse(req.init.body)
+    const userText = body.messages[0].content
+    body.messages = [
+      { role: "system", content: "System line 1" },
+      { role: "developer", content: "Developer line 2" },
+      ...body.messages,
+    ]
+    req.init.body = JSON.stringify(body)
+    const res = await (await loaderOf()).fetch(req.url, req.init)
+    assert.equal(res.status, 200)
+    assert.equal(s.calls.length, 3)
+    const sent = JSON.parse(s.calls[2].init.body)
+    assert.equal(sent.messages.some((m) => m.role === "system" || m.role === "developer"), false)
+    assert.equal(sent.messages[0].role, "user")
+    assert.equal(sent.messages[0].content, `<system>\nSystem line 1\n\nDeveloper line 2\n</system>\n\n${userText}`)
+  } finally {
+    s.restore()
+  }
+})
+
+test("二级折叠成功后开启 30m 前置折叠窗口；off 模式不前置折叠", async () => {
+  let n = 0
+  const s = stubFetch(() => {
+    n += 1
+    return n < 3
+      ? upstreamError(403, { code: 403, msg: "非法请求", type: "permission_error" })
+      : upstreamOk()
+  })
+  try {
+    const req1 = requestFor("deepseek-v4-1-flash-261017")
+    const b1 = JSON.parse(req1.init.body)
+    b1.messages = [{ role: "system", content: "Sys A" }, ...b1.messages]
+    req1.init.body = JSON.stringify(b1)
+    const res1 = await (await loaderOf()).fetch(req1.url, req1.init)
+    assert.equal(res1.status, 200)
+    assert.equal(s.calls.length, 3)
+
+    // 下一条请求在 blocked 模式下应直接前置折叠（只打 1 次，无 system 角色）
+    const req2 = requestFor("deepseek-v4-1-flash-261017")
+    const b2 = JSON.parse(req2.init.body)
+    b2.messages = [{ role: "system", content: "Sys B" }, ...b2.messages]
+    req2.init.body = JSON.stringify(b2)
+    const res2 = await (await loaderOf()).fetch(req2.url, req2.init)
+    assert.equal(res2.status, 200)
+    assert.equal(s.calls.length, 4, "窗口期内直接前置折叠，不再先撞 403")
+    const sent2 = JSON.parse(s.calls[3].init.body)
+    assert.equal(sent2.messages.some((m) => m.role === "system"), false)
+    assert.ok(sent2.messages[0].content.startsWith("<system>\nSys B\n</system>\n\n"))
+
+    // off 模式下不得前置折叠，原样发送 system
+    const req3 = requestFor("deepseek-v4-1-flash-261017")
+    const b3 = JSON.parse(req3.init.body)
+    b3.messages = [{ role: "system", content: "Sys C" }, ...b3.messages]
+    req3.init.body = JSON.stringify(b3)
+    const res3 = await (await loaderOf({}, { first_line_fallback: false })).fetch(req3.url, req3.init)
+    assert.equal(res3.status, 200)
+    assert.equal(s.calls.length, 5)
+    const sent3 = JSON.parse(s.calls[4].init.body)
+    assert.equal(sent3.messages[0].role, "system")
+    assert.equal(sent3.messages[0].content, "Sys C")
+  } finally {
+    s.restore()
+  }
+})
+
+test("first_line_always 模式遇 403 时，二级折叠使用未替换首行的原始 system", async () => {
+  let n = 0
+  const s = stubFetch(() => {
+    n += 1
+    return n === 1
+      ? upstreamError(403, { code: 403, msg: "非法请求", type: "permission_error" })
+      : upstreamOk()
+  })
+  try {
+    const req = requestFor("deepseek-v4-1-flash-261017")
+    const body = JSON.parse(req.init.body)
+    const origSys = "You are Claude Code.\nKeep original line."
+    const userText = body.messages[0].content
+    body.messages = [{ role: "system", content: origSys }, ...body.messages]
+    req.init.body = JSON.stringify(body)
+    const custom = "You are an assistant."
+    const res = await (await loaderOf({ text: custom }, { first_line_always: true })).fetch(req.url, req.init)
+    assert.equal(res.status, 200)
+    assert.equal(s.calls.length, 2)
+    assert.equal(JSON.parse(s.calls[0].init.body).messages[0].content, `${custom}\nKeep original line.`)
+    const folded = JSON.parse(s.calls[1].init.body)
+    assert.equal(folded.messages.some((m) => m.role === "system"), false)
+    assert.equal(folded.messages[0].content, `<system>\n${origSys}\n</system>\n\n${userText}`)
+  } finally {
+    s.restore()
+  }
+})
+
+test("withSystemFoldedIntoUser：覆盖 Anthropic、Responses、数组内容块及无 user 消息形状", () => {
+  // Anthropic 顶层 system（字符串）
+  const anthropicStr = withSystemFoldedIntoUser({
+    system: "Anthropic sys",
+    messages: [{ role: "user", content: "hello" }],
+  })
+  assert.equal("system" in anthropicStr, false)
+  assert.equal(anthropicStr.messages[0].content, "<system>\nAnthropic sys\n</system>\n\nhello")
+
+  // Anthropic 顶层 system（文本块数组）
+  const anthropicArr = withSystemFoldedIntoUser({
+    system: [{ type: "text", text: "Block A" }, { type: "text", text: "Block B" }],
+    messages: [{ role: "user", content: "hi" }],
+  })
+  assert.equal("system" in anthropicArr, false)
+  assert.equal(anthropicArr.messages[0].content, "<system>\nBlock A\nBlock B\n</system>\n\nhi")
+
+  // Responses API 顶层 instructions + 字符串 input
+  const responses = withSystemFoldedIntoUser({
+    instructions: "Resp inst",
+    input: "ping",
+  })
+  assert.equal("instructions" in responses, false)
+  assert.equal(responses.input, "<system>\nResp inst\n</system>\n\nping")
+
+  // user.content 为数组且含 text 块
+  const userWithTextBlock = withSystemFoldedIntoUser({
+    messages: [
+      { role: "system", content: "Sys" },
+      { role: "user", content: [{ type: "image_url", image_url: { url: "data:image/png;base64,AA==" } }, { type: "text", text: "describe" }] },
+    ],
+  })
+  assert.equal(userWithTextBlock.messages[0].content[1].text, "<system>\nSys\n</system>\n\ndescribe")
+
+  // user.content 为数组且只有非文本块
+  const userNoTextBlock = withSystemFoldedIntoUser({
+    messages: [
+      { role: "system", content: "Sys" },
+      { role: "user", content: [{ type: "image_url", image_url: { url: "data:image/png;base64,AA==" } }] },
+    ],
+  })
+  assert.deepEqual(userNoTextBlock.messages[0].content[0], { type: "text", text: "<system>\nSys\n</system>" })
+
+  // 只有 system、没有 user 消息时在头部补一条 user
+  const onlySystem = withSystemFoldedIntoUser({
+    messages: [{ role: "system", content: "Only sys" }],
+  })
+  assert.deepEqual(onlySystem.messages, [{ role: "user", content: "<system>\nOnly sys\n</system>" }])
 })

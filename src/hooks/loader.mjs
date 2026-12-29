@@ -105,6 +105,118 @@ const CONTENT_FILTER_HINT =
 /** 内置兜底首行：不含任何 agent 产品名（实测 200） */
 const FALLBACK_FIRST_LINE = "You are Marvis, Tencent's AI assistant."
 
+/**
+ * 内存级 30 分钟自适应标记：一旦证实「首行替换后仍被 403 且将非空 system 折叠进首条 user 返回 200」，
+ * 在窗口期内前置折叠，避免 agent 多轮工具循环中每轮先连撞 2 次 403 消耗 uskey；到期自动放开重新探测。
+ */
+const FOLD_SYSTEM_TTL_MS = 30 * 60 * 1000
+let foldSystemUntil = 0
+
+function resetFoldSystemWindow() {
+  foldSystemUntil = 0
+}
+
+function extractTextFromContent(content) {
+  if (typeof content === "string") return content.trim() ? content : ""
+  if (!Array.isArray(content)) return ""
+  const parts = []
+  for (const block of content) {
+    if (typeof block === "string" && block.trim()) {
+      parts.push(block)
+    } else if (block && typeof block === "object" && typeof block.text === "string" && block.text.trim()) {
+      parts.push(block.text)
+    }
+  }
+  return parts.join("\n")
+}
+
+/**
+ * 二次兜底：当上游无差别拦截非空 role:"system"/"developer"（改首行仍 403）时，
+ * 提取全部 system / developer / instructions 文本，移除非空 system/developer 消息，
+ * 并以 `<system>\n...\n</system>\n\n` 折叠进第一条 user 消息头部。
+ */
+function withSystemFoldedIntoUser(json) {
+  if (!json || typeof json !== "object") return json
+  const systemChunks = []
+  let removedRole = false
+  let changedTop = false
+  const out = { ...json }
+
+  if (typeof out.system !== "undefined") {
+    const t = extractTextFromContent(out.system)
+    if (t) systemChunks.push(t)
+    delete out.system
+    changedTop = true
+  }
+
+  if (typeof out.instructions === "string") {
+    if (out.instructions.trim()) systemChunks.push(out.instructions)
+    delete out.instructions
+    changedTop = true
+  }
+
+  let restMessages = Array.isArray(out.messages) ? out.messages : null
+  if (restMessages) {
+    const kept = []
+    for (const msg of restMessages) {
+      if (msg && typeof msg === "object" && (msg.role === "system" || msg.role === "developer")) {
+        const t = extractTextFromContent(msg.content)
+        if (t) systemChunks.push(t)
+        removedRole = true
+        continue
+      }
+      kept.push(msg)
+    }
+    if (removedRole) restMessages = kept
+  }
+
+  if (!removedRole && !changedTop && systemChunks.length === 0) {
+    return json
+  }
+
+  const combined = systemChunks.join("\n\n").trim()
+  const prefix = combined ? `<system>\n${combined}\n</system>\n\n` : ""
+
+  if (restMessages) {
+    const nextMessages = [...restMessages]
+    const firstUserIdx = nextMessages.findIndex((m) => m && typeof m === "object" && m.role === "user")
+    if (prefix) {
+      if (firstUserIdx >= 0) {
+        const u = nextMessages[firstUserIdx]
+        if (typeof u.content === "string") {
+          nextMessages[firstUserIdx] = { ...u, content: prefix + u.content }
+        } else if (Array.isArray(u.content)) {
+          const blocks = [...u.content]
+          const firstTextIdx = blocks.findIndex(
+            (b) => b && typeof b === "object" && b.type === "text" && typeof b.text === "string",
+          )
+          if (firstTextIdx >= 0) {
+            blocks[firstTextIdx] = { ...blocks[firstTextIdx], text: prefix + blocks[firstTextIdx].text }
+          } else {
+            blocks.unshift({ type: "text", text: prefix.trimEnd() })
+          }
+          nextMessages[firstUserIdx] = { ...u, content: blocks }
+        } else {
+          nextMessages[firstUserIdx] = { ...u, content: prefix + String(u.content ?? "") }
+        }
+      } else {
+        nextMessages.unshift({ role: "user", content: prefix.trimEnd() })
+      }
+    } else if (nextMessages.length === 0) {
+      return json
+    }
+    out.messages = nextMessages
+    return out
+  }
+
+  if (prefix && typeof out.input === "string") {
+    out.input = prefix + out.input
+    return out
+  }
+
+  return changedTop ? out : json
+}
+
 
 /**
  * 读一次「首行改写」配置。
@@ -472,6 +584,21 @@ export function loaderHook(input, options = {}) {
         }
 
         /**
+         * 403 二次兜底：当上游无差别拦截一切非空 system/developer 消息（首行替换仍 403）时，
+         * 将完整 system/instructions 折叠进第一条 user 的 <system>...</system> 块重试一次。
+         */
+        const retryWithFoldedSystem = async (json) => {
+          const next = withSystemFoldedIntoUser(json)
+          if (next === json) return null
+          try {
+            const retry = await callUpstream(JSON.stringify(next))
+            return retry.ok ? normalizeStreaming(retry) : null
+          } catch {
+            return null
+          }
+        }
+
+        /**
          * 上下文超限兜底：把 `main-auto` 换成 `deepseek-v4-pro-external` **重试一次**。
          *
          * 只在这两个条件同时成立时走：上游回 3000100、请求模型归一后就是 `main-auto`。
@@ -504,8 +631,10 @@ export function loaderHook(input, options = {}) {
         let unavailableModel = null
         /** 请求体里的 system 首行 —— 403 兜底重试拿它比「是不是已经是用户那句」 */
         let systemFirstLine = ""
-        /** 解析后的请求体 —— 403 兜底重试要用它重建 body */
-        let requestJson = null
+        /** 归一后、首行改写前的基准请求体 —— 供 403 一级/二级兜底重试使用 */
+        let normalizedBaseJson = null
+        /** 本次请求是否已在前置窗口期内直接将 system 折叠进 user */
+        let foldedUpfront = false
         if (typeof body === "string") {
           // 只做标记，不改 body —— 命中与否只影响错误文案
           systemFirstLine = systemFirstLineOf(originalBody)
@@ -516,7 +645,6 @@ export function loaderHook(input, options = {}) {
             /* 不是 JSON 就原样转发 */
           }
           if (json && typeof json === "object") {
-            requestJson = json
             let changed = false
             const canonical = canonicalModelId(json.model)
             if (canonical !== json.model) {
@@ -549,8 +677,16 @@ export function loaderHook(input, options = {}) {
                 }
                 throw err
               }
-              // mode=always：用户明确要求「每个请求都换成我填的那句」
-              if (firstLine.mode === "always") {
+              normalizedBaseJson = { ...json }
+              if (firstLine.mode !== "off" && Date.now() < foldSystemUntil) {
+                const folded = withSystemFoldedIntoUser(normalizedBaseJson)
+                if (folded !== normalizedBaseJson) {
+                  json = folded
+                  foldedUpfront = true
+                  changed = true
+                }
+              } else if (firstLine.mode === "always") {
+                // mode=always：用户明确要求「每个请求都换成我填的那句」
                 const forced = withFirstLineInBody(json, firstLine.text)
                 if (forced !== json) {
                   json = forced
@@ -618,11 +754,20 @@ export function loaderHook(input, options = {}) {
         //   而 403 + 这个组合目前只出现在内容过滤上（模型无权限是 400「无效模型id」）。
         //   宁可多给一句「进群」，也不要把人甩回宿主那句「API 密钥无效」。
         if (response.status === 403 && /非法请求|permission_error/i.test(text)) {
-          // 兜底：把 system 首行换成**用户自己写的那句**（选项「提示词首行替换」；留空 = 内置兜底句）
+          // 一级兜底：把 system 首行换成**用户自己写的那句**（选项「提示词首行替换」；留空 = 内置兜底句）
           // 重试一次。已经是那句就不白试（省一次请求，也不掩盖真问题）。
-          if (firstLine.mode === "blocked" && requestJson && systemFirstLine !== firstLine.text) {
-            const retried = await retryWithFallbackFirstLine(requestJson)
+          if (firstLine.mode === "blocked" && !foldedUpfront && normalizedBaseJson && systemFirstLine !== firstLine.text) {
+            const retried = await retryWithFallbackFirstLine(normalizedBaseJson)
             if (retried) return retried
+          }
+          // 二级兜底：当上游无差别拦截一切非空 system/developer 消息（改首行仍 403）时，
+          // 将完整 system/instructions 折叠进第一条 user 的 <system> 块重试一次，成功则开启 30m 前置折叠。
+          if (firstLine.mode !== "off" && !foldedUpfront && normalizedBaseJson) {
+            const foldedRetried = await retryWithFoldedSystem(normalizedBaseJson)
+            if (foldedRetried) {
+              foldSystemUntil = Date.now() + FOLD_SYSTEM_TTL_MS
+              return foldedRetried
+            }
           }
           return errorResponse(403, "content_filtered", CONTENT_FILTER_HINT)
         }
@@ -636,4 +781,4 @@ export function loaderHook(input, options = {}) {
   }
 }
 
-export { DEFAULT_MODEL, credsOf }
+export { DEFAULT_MODEL, credsOf, withSystemFoldedIntoUser, resetFoldSystemWindow }
