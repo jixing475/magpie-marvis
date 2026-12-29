@@ -3,6 +3,13 @@
 > 每个版本一节，**一条一行**，说用户能感知的变化。
 > 格式与规矩见 [UPDATING.md](./UPDATING.md)。
 
+## 0.3.5 — 2026-12-29
+
+**修（工具 schema 容器递归清洗与 Windows 1.60.38.x 本机导入）**
+
+- `withObjectType()` 递归覆盖 `$defs` / `definitions` / `dependentSchemas` / `contains` / `propertyNames` / `unevaluatedProperties` / `unevaluatedItems`，清除藏在 schema 容器里的 `\p{…}` / `\P{…}` 正则并补齐缺失的 `type: "object"`（#4）
+- Windows「从本机导入」适配 Marvis 1.60.38.x 的 `login_openid" <hex>` 内存新形状，内存扫描器改为单遍多关键字，并修正旧 cookie 形状里 guid 正则的词边界 bug（#6）
+
 ## 0.3.4 — 2026-12-29
 
 **修（上游拦截非空 system/developer 消息时的二次兜底）**
