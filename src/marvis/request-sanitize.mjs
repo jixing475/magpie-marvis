@@ -468,8 +468,8 @@ export function scrubIdentityText(text, fallbackFirstLine = DEFAULT_FALLBACK_FIR
   }
 
   let next = text
-  // 1. 先保护代码片段与 CLI 参数（技术标识不能当身份词改写）
-  next = next.replace(/```[\s\S]*?(?:```|$)/g, stash)
+  // 1. 先保护代码片段与 CLI 参数（技术标识不能当身份词改写；仅保护闭合围栏，防止单个未闭合 ``` 屏蔽整段后续文本）
+  next = next.replace(/```[\s\S]*?```/g, stash)
   next = next.replace(/`[^`\n]*`/g, stash)
   next = next.replace(
     /(?<![A-Za-z0-9_-])--[A-Za-z][A-Za-z0-9-]*(?:\s*=\s*|\s+)(?:"[^"]*"|'[^']*'|[^\s,;，；。)）]+)/g,
@@ -503,11 +503,11 @@ export function scrubIdentityText(text, fallbackFirstLine = DEFAULT_FALLBACK_FIR
   next = next.replace(/\bCursor\s+(?:IDE|Agent|Editor)\b/gi, "the editor assistant")
   next = next.replace(/\bOpenAI['’]s\s+Codex\b/gi, "the coding assistant")
 
-  // 5. 替换独立厂商/客户端名词（避开路径段、下划线/连字符标识符）
-  next = next.replace(/(?<![/._-])\bAnthropic['’]s\b(?![/._-])/gi, "the provider's")
-  next = next.replace(/(?<![/._-])\bAnthropic\b(?![/._-])/gi, "the provider")
-  next = next.replace(/(?<![/._-])\bOpenCode\b(?![/._-])/gi, "the coding assistant")
-  next = next.replace(/(?<![/._-])\bClaude\b(?![/._-])/gi, "the assistant")
+  // 5. 替换独立厂商/客户端名词（避开路径段、下划线/连字符/点号属性标识符，但不因英文句末句号漏洗）
+  next = next.replace(/(?<![/._-])\bAnthropic['’]s\b(?![/_-]|\.[A-Za-z0-9_])/gi, "the provider's")
+  next = next.replace(/(?<![/._-])\bAnthropic\b(?![/_-]|\.[A-Za-z0-9_])/gi, "the provider")
+  next = next.replace(/(?<![/._-])\bOpenCode\b(?![/_-]|\.[A-Za-z0-9_])/gi, "the coding assistant")
+  next = next.replace(/(?<![/._-])\bClaude\b(?![/_-]|\.[A-Za-z0-9_])/gi, "the assistant")
 
   // 6. 还原受保护片段
   for (let i = 0; i < preserved.length; i += 1) {
@@ -633,25 +633,43 @@ function scrubAvailableToolsBody(blockBody, fallbackFirstLine) {
 
 const FOLDED_SYSTEM_OPEN = "<system>\n"
 const FOLDED_SYSTEM_CLOSE = "\n</system>"
+const FOLDED_TOOLS_BOUNDARY = "\n\n<available_tools>\n"
 
 /**
  * 找插件前导折叠块（`^<system>\n`）的外层闭合位置。
  * 要求闭合 `\n</system>` 之后是文末或 `\n\n`（插件前缀后面紧跟 `<available_tools>` 或用户正文），
- * 这样 system 正文里的嵌套字面 `</system>` 不会提前截断整块。
+ * 这样 system 正文里的嵌套字面 `</system>` 不会提前截断整块；同时：
+ *   · 严格止步于 `\n\n<available_tools>\n` 之前，绝不跨过工具目录吞入工具名/参数键/枚举；
+ *   · 一旦命中合法的 `\n</system>\n\n` 后，若其后出现新的 `<system>\n` 起始标签，停止继续贪婪扩展，
+ *     避免跨过用户正文吞入后续字面 `<system>` 示例块。
  *
  * @param {string} text
+ * @param {number} [limit]
  * @returns {number}
  */
 function findLeadingSystemClose(text, limit = text.length) {
-  // 外层闭合优先取最靠后的满足「后面是文末或 \n\n」的 \n</system>（greedy），
-  // 避免 system 正文里嵌套的字面 `</system>` 提前截断整块导致尾部漏洗。
+  let effectiveLimit = limit
+  const toolsBoundaryIdx = text.indexOf(FOLDED_TOOLS_BOUNDARY, FOLDED_SYSTEM_OPEN.length)
+  if (toolsBoundaryIdx >= 0 && toolsBoundaryIdx < effectiveLimit) {
+    effectiveLimit = toolsBoundaryIdx
+  }
+
   let result = -1
   let from = FOLDED_SYSTEM_OPEN.length
-  while (from <= text.length) {
+  while (from <= effectiveLimit) {
     const idx = text.indexOf(FOLDED_SYSTEM_CLOSE, from)
     if (idx < 0) break
     const after = idx + FOLDED_SYSTEM_CLOSE.length
-    if (after <= limit && (after === text.length || text.startsWith("\n\n", after))) result = idx
+    if (after > effectiveLimit) break
+    if (after === text.length || text.startsWith("\n\n", after)) {
+      result = idx
+      if (text.startsWith("\n\n", after)) {
+        const nextOpen = text.indexOf(FOLDED_SYSTEM_OPEN, after + 2)
+        if (nextOpen >= 0 && nextOpen < effectiveLimit) {
+          effectiveLimit = nextOpen
+        }
+      }
+    }
     from = idx + 1
   }
   return result

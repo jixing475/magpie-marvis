@@ -188,3 +188,45 @@ test("B1: token / uin 键值与 sk- 前缀凭据被脱敏（含 JSON 错误体�
   assert.equal(diag.upstreamMsg.includes("truncated prompt body secret"), false)
   assert.equal(diag.bodySnippet.includes(token), false)
 })
+
+test("P2-B: 非测试运行态拒绝相对路径与 ~/.cache/magpie 之外的绝对路径，放行 ~/.cache/magpie 内绝对路径", () => {
+  const prevHome = process.env.HOME
+  const prevCtx = process.env.NODE_TEST_CONTEXT
+  const prevEv = process.env.MARVIS_403_EVIDENCE_PATH
+  const fakeHome = makeTempDir()
+  const allowedInsideCache = join(fakeHome, ".cache", "magpie", "custom-403.json")
+  const prefixCollisionOutside = join(fakeHome, ".cache", "magpie-evil", "escape.json")
+
+  process.env.HOME = fakeHome
+  delete process.env.NODE_TEST_CONTEXT
+  delete process.env.MARVIS_403_EVIDENCE_PATH
+  try {
+    // 1. 相对路径拒绝（options 与 env 均拒绝）
+    assert.equal(resolveEvidencePath({ forbiddenEvidencePath: "rel/escape.json" }), "")
+    assert.equal(resolveEvidencePath({ evidencePath: "rel/escape.json" }), "")
+
+    // 2. ~/.cache/magpie 之外的绝对路径与前缀碰撞目录拒绝
+    assert.equal(resolveEvidencePath({ forbiddenEvidencePath: "/tmp/outside-cache.json" }), "")
+    assert.equal(resolveEvidencePath({ forbiddenEvidencePath: prefixCollisionOutside }), "")
+    assert.equal(resolveEvidencePath({ forbiddenEvidencePath: join(fakeHome, ".cache", "magpie") }), "")
+
+    // 3. 环境变量同样受非测试路径边界约束
+    process.env.MARVIS_403_EVIDENCE_PATH = "rel/escape.json"
+    assert.equal(resolveEvidencePath({}), "")
+    process.env.MARVIS_403_EVIDENCE_PATH = "/tmp/outside-cache.json"
+    assert.equal(resolveEvidencePath({}), "")
+    process.env.MARVIS_403_EVIDENCE_PATH = allowedInsideCache
+    assert.equal(resolveEvidencePath({}), allowedInsideCache)
+    delete process.env.MARVIS_403_EVIDENCE_PATH
+
+    // 4. ~/.cache/magpie 内的绝对路径正常放行
+    assert.equal(resolveEvidencePath({ forbiddenEvidencePath: allowedInsideCache }), allowedInsideCache)
+  } finally {
+    if (prevHome === undefined) delete process.env.HOME
+    else process.env.HOME = prevHome
+    if (prevCtx === undefined) delete process.env.NODE_TEST_CONTEXT
+    else process.env.NODE_TEST_CONTEXT = prevCtx
+    if (prevEv === undefined) delete process.env.MARVIS_403_EVIDENCE_PATH
+    else process.env.MARVIS_403_EVIDENCE_PATH = prevEv
+  }
+})

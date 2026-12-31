@@ -961,6 +961,18 @@ export function loaderHook(input, options = {}) {
               normalizedBaseJson = { ...json }
               const now = Date.now()
               const windows = getFallbackWindowBucket(endpointPath, windowModel)
+              // L5 身份词清洗必须在结构化请求上先于折叠/工具复用/外壳清理执行：
+              //   · 精确清洗 system / instructions / 中途 system|developer / 工具 description；
+              //   · 避免折叠后跨 <available_tools> 或用户正文字面 </system> 误伤；
+              //   · 天然覆盖 [user, system, user] 就地折叠并合并后的中途 system。
+              if (firstLine.scrubIdentity && windows && now < windows.scrubIdentityUntil) {
+                const scrubRes = withIdentityScrubbed(json, { fallbackFirstLine: firstLine.text })
+                if (scrubRes.changed) {
+                  json = scrubRes.json
+                  scrubIdentityUpfront = true
+                  changed = true
+                }
+              }
               if (firstLine.mode !== "off") {
                 if (windows && now < windows.foldSystemUntil) {
                   const folded = withSystemFoldedIntoUser(json)
@@ -985,14 +997,6 @@ export function loaderHook(input, options = {}) {
                 if (cleanRes.changed) {
                   json = cleanRes.json
                   cleanShellUpfront = true
-                  changed = true
-                }
-              }
-              if (firstLine.scrubIdentity && windows && now < windows.scrubIdentityUntil) {
-                const scrubRes = withIdentityScrubbed(json, { fallbackFirstLine: firstLine.text })
-                if (scrubRes.changed) {
-                  json = scrubRes.json
-                  scrubIdentityUpfront = true
                   changed = true
                 }
               }
@@ -1166,16 +1170,16 @@ export function loaderHook(input, options = {}) {
             }
 
             /** L4/L5 在 mode=off 时尊重用户关闭 system 折叠的意愿，不夹带 L2/L3 改写 */
-            const prepareFallbackBase = () => {
+            const prepareFallbackBase = (sourceJson = normalizedBaseJson) => {
               if (firstLine.mode === "off") {
                 return {
-                  baseJson: normalizedBaseJson,
-                  muxRes: { json: normalizedBaseJson, changed: false, muxed: false },
+                  baseJson: sourceJson,
+                  muxRes: { json: sourceJson, changed: false, muxed: false },
                   foldedChanged: false,
                 }
               }
-              const folded = withSystemFoldedIntoUser(normalizedBaseJson)
-              const foldedChanged = folded !== normalizedBaseJson
+              const folded = withSystemFoldedIntoUser(sourceJson)
+              const foldedChanged = folded !== sourceJson
               const muxRes = withToolsMultiplexed(folded)
               return { baseJson: muxRes.json, muxRes, foldedChanged }
             }
@@ -1256,15 +1260,16 @@ export function loaderHook(input, options = {}) {
                 })
                 if (l4Res) return l4Res
 
-                // L5：折叠文本身份词清洗（严禁 L6 丢 system、严禁 L7 删减工具目录）
+                // L5：结构化请求先做身份词清洗，再按 L2 → L3 → L4 折叠/复用/清外壳
+                // （严禁 L6 丢 system、严禁 L7 删减工具目录）
                 const l5Res = await runFallbackLevel("L5_scrub_identity", () => {
                   if (!firstLine.scrubIdentity) return { changed: false, skipReason: "disabled" }
                   if (!normalizedBaseJson) return { changed: false, skipReason: "no_json" }
-                  const { baseJson, muxRes, foldedChanged } = prepareFallbackBase()
+                  const scrubRes = withIdentityScrubbed(normalizedBaseJson, { fallbackFirstLine: firstLine.text })
+                  const { baseJson, muxRes, foldedChanged } = prepareFallbackBase(scrubRes.json)
                   const cleanRes = firstLine.cleanShell
                     ? withCleanShell(baseJson, endpointPath)
                     : { json: baseJson, changed: false }
-                  const scrubRes = withIdentityScrubbed(cleanRes.json, { fallbackFirstLine: firstLine.text })
                   const advancesBeyondUpfront =
                     (scrubRes.changed && !scrubIdentityUpfront) ||
                     (scrubIdentityUpfront &&
@@ -1275,7 +1280,7 @@ export function loaderHook(input, options = {}) {
                     return { changed: false, skipReason: scrubIdentityUpfront ? "upfront_active" : "no_change" }
                   }
                   return {
-                    json: scrubRes.json,
+                    json: cleanRes.json,
                     changed: true,
                     muxed: muxRes.muxed,
                     muxChanged: muxRes.changed,

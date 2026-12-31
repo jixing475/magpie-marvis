@@ -8,6 +8,7 @@ import test from "node:test"
 import assert from "node:assert/strict"
 
 import { scrubIdentityText, withCleanShell, withIdentityScrubbed } from "../src/marvis/request-sanitize.mjs"
+import { withSystemFoldedIntoUser } from "../src/hooks/loader.mjs"
 
 const FALLBACK = "You are Marvis, Tencent's AI assistant."
 
@@ -186,4 +187,95 @@ test("P2-1: withCleanShell 数组输入形态折叠开发者消息后同样合�
   const mergedText = json.input[2].content.map((b) => b.text).join("\n")
   assert.ok(mergedText.includes("mid rule"))
   assert.ok(mergedText.includes("u2"))
+})
+
+// ─────────────────────────────────────────────────────────────
+// R2-B1 — findLeadingSystemClose 边界加固 + 结构化先洗后折叠
+// ─────────────────────────────────────────────────────────────
+
+test("R2-B1 载荷 1: 已折叠文本含 <available_tools> 且用户正文带 \\n</system>\\n\\n 时，不吞工具目录、不破坏工具名/参数键/枚举", () => {
+  const toolDef = {
+    name: "ClaudeCodeRunner",
+    description: "Execute command via Claude Code by Anthropic.",
+    parameters: {
+      type: "object",
+      properties: {
+        anthropic_mode: {
+          type: "string",
+          enum: ["Claude Code", "Anthropic", "OpenCode"],
+          description: "Mode used by Claude Code.",
+        },
+      },
+      required: ["anthropic_mode"],
+    },
+  }
+  const userTail = "User prose mentions a closing tag:\n</system>\n\nAnd still discusses Claude Code & Anthropic."
+  const folded =
+    "<system>\nYou are Claude Code, Anthropic's official CLI for Claude.\n</system>\n\n" +
+    `<available_tools>\n${JSON.stringify(toolDef)}\n</available_tools>\n\n` +
+    userTail
+
+  const res = withIdentityScrubbed({ messages: [{ role: "user", content: folded }] }, { fallbackFirstLine: FALLBACK })
+  assert.equal(res.changed, true)
+  const out = res.json.messages[0].content
+
+  // 前导 system 已清洗
+  assert.ok(out.startsWith(`<system>\n${FALLBACK}\n</system>\n\n<available_tools>\n`))
+  // 解析 <available_tools> 块内工具 JSON：工具名、参数键、enum 完整保留，仅 description 被清洗
+  const m = out.match(/<available_tools>\n([\s\S]*?)\n<\/available_tools>/)
+  assert.ok(m, "<available_tools> 块必须完整存在")
+  const parsedTool = JSON.parse(m[1])
+  assert.equal(parsedTool.name, "ClaudeCodeRunner")
+  assert.ok("anthropic_mode" in parsedTool.parameters.properties)
+  assert.deepEqual(parsedTool.parameters.properties.anthropic_mode.enum, ["Claude Code", "Anthropic", "OpenCode"])
+  assert.equal(parsedTool.description, "Execute command via the CLI assistant by the provider.")
+  assert.equal(parsedTool.parameters.properties.anthropic_mode.description, "Mode used by the CLI assistant.")
+  // 用户正文逐字保留
+  assert.ok(out.endsWith(`\n\n${userTail}`), "用户正文不得被前导块贪婪吞并")
+})
+
+test("R2-B1 载荷 2: 已折叠文本用户正文含字面 <system>\\n...\\n</system>\\n\\n 示例块时，普通用户正文零改写", () => {
+  const userProse =
+    "Please keep my ordinary prose about Claude Code intact.\n\nExample tag:\n<system>\nClaude Code literal\n</system>\n\nAnd keep Anthropic here too."
+  const folded = `<system>\nYou are Claude Code, Anthropic's official CLI for Claude.\n</system>\n\n${userProse}`
+
+  const res = withIdentityScrubbed({ messages: [{ role: "user", content: folded }] }, { fallbackFirstLine: FALLBACK })
+  assert.equal(res.changed, true)
+  assert.equal(res.json.messages[0].content, `<system>\n${FALLBACK}\n</system>\n\n${userProse}`)
+})
+
+test("R2-B1 载荷 3: [user, system, user] 先清洗后折叠，中途 system 被清洗而 u1/u2 用户正文原样保留", () => {
+  const payload = {
+    model: "deepseek-v4-1-flash-261017",
+    messages: [
+      { role: "user", content: "u1 about Claude Code" },
+      { role: "system", content: "Mid rule: You are Claude Code by Anthropic." },
+      { role: "user", content: "u2 about Anthropic" },
+    ],
+  }
+  const scrubbed = withIdentityScrubbed(payload, { fallbackFirstLine: FALLBACK })
+  assert.equal(scrubbed.changed, true)
+  const folded = withSystemFoldedIntoUser(scrubbed.json)
+  assert.equal(folded.messages.length, 1)
+  assert.equal(
+    folded.messages[0].content,
+    "u1 about Claude Code\n\n<system>\nMid rule: You are the CLI assistant by the provider.\n</system>\n\nu2 about Anthropic",
+  )
+})
+
+// ─────────────────────────────────────────────────────────────
+// P2-A — 未闭合 ``` 围栏不得屏蔽后续 system 文本的身份清洗
+// ─────────────────────────────────────────────────────────────
+
+test("P2-A: 单个未闭合 ``` 字面量不会屏蔽后续身份句清洗（闭合围栏仍受保护）", () => {
+  const unclosed = "Rule with literal ``` fence\nYou are Claude Code, Anthropic's official CLI for Claude."
+  const out = scrubIdentityText(unclosed, FALLBACK)
+  assert.equal(out, `Rule with literal \`\`\` fence\n${FALLBACK}`)
+  assert.equal(/\bClaude\s+Code\b|\bAnthropic\b/i.test(out), false)
+
+  const pairedThenUnclosed =
+    "```sh\nclaude --agent claude\n```\nUnclosed ``` marker\nYou are Claude Code, Anthropic's official CLI for Claude."
+  const out2 = scrubIdentityText(pairedThenUnclosed, FALLBACK)
+  assert.ok(out2.startsWith("```sh\nclaude --agent claude\n```\n"), "闭合代码块内的 claude 仍受保护")
+  assert.ok(out2.endsWith(`Unclosed \`\`\` marker\n${FALLBACK}`), "未闭合 ``` 之后的身份句必须被清洗")
 })

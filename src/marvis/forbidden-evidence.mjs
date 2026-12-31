@@ -239,14 +239,32 @@ function assertNoEvidenceSymlinks(filePath) {
 }
 
 /**
+ * 校验显式传入或环境变量指定的证据路径：
+ *   · 任何环境均拒绝含 `..` 穿越段的路径；
+ *   · 非测试运行态（`!process.env.NODE_TEST_CONTEXT`）下只允许严格位于 `~/.cache/magpie` 内的绝对路径，
+ *     拒绝相对路径与指向 `~/.cache/magpie` 之外的绝对路径。
+ *
+ * @param {string} raw
+ * @returns {string}
+ */
+function validateExplicitEvidencePath(raw) {
+  if (hasTraversalSegment(raw)) return ""
+  if (process.env.NODE_TEST_CONTEXT) return raw
+  if (!isAbsolute(raw)) return ""
+  const cacheDir = resolve(join(homedir(), ".cache", "magpie"))
+  const resolvedFile = resolve(raw)
+  return isWithinDir(cacheDir, resolvedFile) ? resolvedFile : ""
+}
+
+/**
  * 解析本地 403 证据文件路径：
  *   1. `options.forbiddenEvidencePath` / `options.evidencePath` 显式传入时优先（传 `false` / `null` 显式关闭）；
  *   2. 环境变量 `MARVIS_403_EVIDENCE_PATH` 次之；
  *   3. `node --test` 运行期内未显式传路径则默认不落盘，避免离线单测污染本机 `~/.cache/magpie`；
  *   4. 真实运行态落入 `~/.cache/magpie/marvis-403-evidence.json`。
  *
- * 任何显式/环境变量/默认路径包含 `..` 穿越段一律拒绝（返回 `""`）；默认路径额外校验严格位于
- * `~/.cache/magpie` 内。
+ * 任何显式/环境变量/默认路径包含 `..` 穿越段一律拒绝（返回 `""`）；非测试环境下所有显式、
+ * 环境变量及默认路径均须为绝对路径且严格位于 `~/.cache/magpie` 内。
  *
  * @param {any} [options]
  * @returns {string}
@@ -255,12 +273,10 @@ export function resolveEvidencePath(options) {
   const explicit = options?.forbiddenEvidencePath ?? options?.evidencePath
   if (explicit === false || explicit === null) return ""
   if (typeof explicit === "string" && explicit.trim()) {
-    const raw = explicit.trim()
-    return hasTraversalSegment(raw) ? "" : raw
+    return validateExplicitEvidencePath(explicit.trim())
   }
   if (typeof process.env.MARVIS_403_EVIDENCE_PATH === "string" && process.env.MARVIS_403_EVIDENCE_PATH.trim()) {
-    const raw = process.env.MARVIS_403_EVIDENCE_PATH.trim()
-    return hasTraversalSegment(raw) ? "" : raw
+    return validateExplicitEvidencePath(process.env.MARVIS_403_EVIDENCE_PATH.trim())
   }
   if (process.env.NODE_TEST_CONTEXT) return ""
   const cacheDir = join(homedir(), ".cache", "magpie")
