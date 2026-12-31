@@ -1060,4 +1060,133 @@ test("withSystemFoldedIntoUser：覆盖 Anthropic、Responses、数组内容块�
     messages: [{ role: "system", content: "Only sys" }],
   })
   assert.deepEqual(onlySystem.messages, [{ role: "user", content: "<system>\nOnly sys\n</system>" }])
+
+  // Responses API 数组 input（含 developer + input_text user）
+  const respArr = withSystemFoldedIntoUser({
+    instructions: "Top inst",
+    input: [
+      { role: "developer", content: "Dev rule" },
+      { role: "user", content: [{ type: "input_text", text: "ask" }] },
+    ],
+  })
+  assert.equal("instructions" in respArr, false)
+  assert.equal(respArr.input.length, 1)
+  assert.equal(respArr.input[0].content[0].text, "<system>\nTop inst\n\nDev rule\n</system>\n\nask")
+})
+
+// ─────────────────────────────────────────────────────────────
+// 三级兜底：上游同时拦截 tools.length >= 3（4100406）时折叠为单分发工具并透明解包
+// ─────────────────────────────────────────────────────────────
+
+test("三级兜底：带 system + >=3 工具连撞 403 时，第 4 跳压成单工具返回 200 并解包 tool_calls，且开启 30m 窗口", async () => {
+  const mkTools = () =>
+    ["Read", "Bash", "Edit"].map((name) => ({
+      type: "function",
+      function: { name, description: name, parameters: { type: "object", properties: { p: { type: "string" } } } },
+    }))
+
+  const s = stubFetch((_url, init) => {
+    const b = JSON.parse(init.body)
+    const hasSys = Array.isArray(b.messages) && b.messages.some((m) => m.role === "system" || m.role === "developer")
+    const tooManyTools = Array.isArray(b.tools) && b.tools.length >= 3
+    if (hasSys || tooManyTools) {
+      return upstreamError(403, { code: 4100406, msg: "非法请求" })
+    }
+    return new Response(
+      JSON.stringify({
+        id: "cmpl-mux",
+        choices: [
+          {
+            index: 0,
+            message: {
+              role: "assistant",
+              content: "",
+              tool_calls: [
+                {
+                  id: "call_mux_1",
+                  type: "function",
+                  function: {
+                    name: "__marvis_tool_dispatch",
+                    arguments: '{"name":"Read","arguments":{"p":"/etc/hosts"}}',
+                  },
+                },
+              ],
+            },
+            finish_reason: "tool_calls",
+          },
+        ],
+      }),
+      { status: 200, headers: { "content-type": "application/json" } },
+    )
+  })
+
+  try {
+    const req1 = requestFor("deepseek-v4-1-flash-261017")
+    const b1 = JSON.parse(req1.init.body)
+    b1.messages = [{ role: "system", content: "You are Claude Code." }, ...b1.messages]
+    b1.tools = mkTools()
+    req1.init.body = JSON.stringify(b1)
+
+    const res1 = await (await loaderOf()).fetch(req1.url, req1.init)
+    assert.equal(res1.status, 200)
+    assert.equal(s.calls.length, 4, "原样 → 换首行 → 仅折叠 system → 折叠 system + 单工具复用")
+    const j1 = await res1.json()
+    assert.deepEqual(j1.choices[0].message.tool_calls[0].function, {
+      name: "Read",
+      arguments: '{"p":"/etc/hosts"}',
+    })
+
+    // 30m 窗口内下一轮多工具请求应 1 次直达且继续解包
+    const req2 = requestFor("deepseek-v4-1-flash-261017")
+    const b2 = JSON.parse(req2.init.body)
+    b2.messages = [{ role: "system", content: "You are Claude Code." }, ...b2.messages]
+    b2.tools = mkTools()
+    req2.init.body = JSON.stringify(b2)
+
+    const res2 = await (await loaderOf()).fetch(req2.url, req2.init)
+    assert.equal(res2.status, 200)
+    assert.equal(s.calls.length, 5, "窗口期内直接前置折叠 system 与多工具，不再撞 403")
+    const j2 = await res2.json()
+    assert.equal(j2.choices[0].message.tool_calls[0].function.name, "Read")
+  } finally {
+    s.restore()
+  }
+})
+
+test("无工具请求先开启 foldSystemUntil 后，后续 >=3 工具请求遇 403 能继续升级到三级单工具兜底", async () => {
+  const s = stubFetch((_url, init) => {
+    const b = JSON.parse(init.body)
+    const hasSys = Array.isArray(b.messages) && b.messages.some((m) => m.role === "system")
+    const tooManyTools = Array.isArray(b.tools) && b.tools.length >= 3
+    if (hasSys || tooManyTools) {
+      return upstreamError(403, { code: 4100406, msg: "非法请求" })
+    }
+    return upstreamOk()
+  })
+
+  try {
+    // 第 1 个请求无工具：触发二级折叠并开启 foldSystemUntil
+    const req1 = requestFor("deepseek-v4-1-flash-261017")
+    const b1 = JSON.parse(req1.init.body)
+    b1.messages = [{ role: "system", content: "Sys 1" }, ...b1.messages]
+    req1.init.body = JSON.stringify(b1)
+    const res1 = await (await loaderOf()).fetch(req1.url, req1.init)
+    assert.equal(res1.status, 200)
+    assert.equal(s.calls.length, 3)
+
+    // 第 2 个请求带 3 个工具：前置折叠了 system 但未折叠 tools → 首跳 403 后直接升级三级兜底（共 2 跳）
+    const req2 = requestFor("deepseek-v4-1-flash-261017")
+    const b2 = JSON.parse(req2.init.body)
+    b2.messages = [{ role: "system", content: "Sys 2" }, ...b2.messages]
+    b2.tools = ["T1", "T2", "T3"].map((name) => ({
+      type: "function",
+      function: { name, parameters: { type: "object" } },
+    }))
+    req2.init.body = JSON.stringify(b2)
+    const res2 = await (await loaderOf()).fetch(req2.url, req2.init)
+    assert.equal(res2.status, 200)
+    assert.equal(s.calls.length, 5, "首跳前置折叠 system 被拦后直接走三级单工具复用，不再卡死在 content_filtered")
+  } finally {
+    s.restore()
+  }
 })

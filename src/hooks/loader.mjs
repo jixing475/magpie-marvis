@@ -12,6 +12,7 @@
 import { BASE_V1, DEFAULT_MODEL, DISPLAY_BY_SLOT, PROVIDER, canonicalModelId, isUnavailableModel, FIRST_LINE_OPTION_KEY } from "../context.mjs"
 import { llmHeaders } from "../marvis/protocol.mjs"
 import { normalizeTools } from "../marvis/tool-schema.mjs"
+import { withToolsMultiplexed, unwrapMultiplexedResponse } from "../marvis/tool-mux.mjs"
 import { InvalidImageError, normalizeMessages } from "../marvis/images.mjs"
 
 /**
@@ -111,9 +112,11 @@ const FALLBACK_FIRST_LINE = "You are Marvis, Tencent's AI assistant."
  */
 const FOLD_SYSTEM_TTL_MS = 30 * 60 * 1000
 let foldSystemUntil = 0
+let muxToolsUntil = 0
 
 function resetFoldSystemWindow() {
   foldSystemUntil = 0
+  muxToolsUntil = 0
 }
 
 function extractTextFromContent(content) {
@@ -170,6 +173,21 @@ function withSystemFoldedIntoUser(json) {
     if (removedRole) restMessages = kept
   }
 
+  let restInput = !restMessages && Array.isArray(out.input) ? out.input : null
+  if (restInput) {
+    const kept = []
+    for (const item of restInput) {
+      if (item && typeof item === "object" && (item.role === "system" || item.role === "developer")) {
+        const t = extractTextFromContent(item.content)
+        if (t) systemChunks.push(t)
+        removedRole = true
+        continue
+      }
+      kept.push(item)
+    }
+    if (removedRole) restInput = kept
+  }
+
   if (!removedRole && !changedTop && systemChunks.length === 0) {
     return json
   }
@@ -211,6 +229,42 @@ function withSystemFoldedIntoUser(json) {
 
   if (prefix && typeof out.input === "string") {
     out.input = prefix + out.input
+    return out
+  }
+
+  if (restInput) {
+    const nextInput = [...restInput]
+    const firstUserIdx = nextInput.findIndex((m) => m && typeof m === "object" && m.role === "user")
+    if (prefix) {
+      if (firstUserIdx >= 0) {
+        const u = nextInput[firstUserIdx]
+        if (typeof u.content === "string") {
+          nextInput[firstUserIdx] = { ...u, content: prefix + u.content }
+        } else if (Array.isArray(u.content)) {
+          const blocks = [...u.content]
+          const firstTextIdx = blocks.findIndex(
+            (b) =>
+              b &&
+              typeof b === "object" &&
+              (b.type === "input_text" || b.type === "text") &&
+              typeof b.text === "string",
+          )
+          if (firstTextIdx >= 0) {
+            blocks[firstTextIdx] = { ...blocks[firstTextIdx], text: prefix + blocks[firstTextIdx].text }
+          } else {
+            blocks.unshift({ type: "input_text", text: prefix.trimEnd() })
+          }
+          nextInput[firstUserIdx] = { ...u, content: blocks }
+        } else {
+          nextInput[firstUserIdx] = { ...u, content: prefix + String(u.content ?? "") }
+        }
+      } else {
+        nextInput.unshift({ role: "user", content: prefix.trimEnd() })
+      }
+    } else if (nextInput.length === 0) {
+      return json
+    }
+    out.input = nextInput
     return out
   }
 
@@ -599,6 +653,28 @@ export function loaderHook(input, options = {}) {
         }
 
         /**
+         * 403 三次兜底：当上游同时拦截多工具数组（tools.length >= 3 → 4100406）时，
+         * 在折叠 system 的基础上把工具目录收入 <available_tools> 并压成单分发工具重试一次，
+         * 成功后透明解包流式/非流式 tool_calls。
+         */
+        const retryWithMultiplexedTools = async (json) => {
+          const folded = withSystemFoldedIntoUser(json)
+          const muxRes = withToolsMultiplexed(folded)
+          if (!muxRes.changed) return null
+          try {
+            const retry = await callUpstream(JSON.stringify(muxRes.json))
+            if (!retry.ok) return null
+            const streamed = normalizeStreaming(retry)
+            return {
+              response: muxRes.muxed ? unwrapMultiplexedResponse(streamed) : streamed,
+              foldedSystem: folded !== json,
+            }
+          } catch {
+            return null
+          }
+        }
+
+        /**
          * 上下文超限兜底：把 `main-auto` 换成 `deepseek-v4-pro-external` **重试一次**。
          *
          * 只在这两个条件同时成立时走：上游回 3000100、请求模型归一后就是 `main-auto`。
@@ -616,7 +692,9 @@ export function loaderHook(input, options = {}) {
           if (canonicalModelId(json?.model) !== DEFAULT_MODEL) return null
           try {
             const retry = await callUpstream(JSON.stringify({ ...json, model: LARGE_CONTEXT_MODEL }))
-            return retry.ok ? normalizeStreaming(retry) : null
+            if (!retry.ok) return null
+            const streamed = normalizeStreaming(retry)
+            return muxedUpfront ? unwrapMultiplexedResponse(streamed) : streamed
           } catch {
             return null
           }
@@ -635,6 +713,10 @@ export function loaderHook(input, options = {}) {
         let normalizedBaseJson = null
         /** 本次请求是否已在前置窗口期内直接将 system 折叠进 user */
         let foldedUpfront = false
+        /** 本次请求是否已在前置窗口期内直接将多工具折叠为单分发工具且需解包响应 */
+        let muxedUpfront = false
+        /** 本次请求是否已在前置窗口期内应用过工具数组收缩（含 tool_choice 单工具裁剪） */
+        let toolsCollapsedUpfront = false
         if (typeof body === "string") {
           // 只做标记，不改 body —— 命中与否只影响错误文案
           systemFirstLine = systemFirstLineOf(originalBody)
@@ -678,19 +760,32 @@ export function loaderHook(input, options = {}) {
                 throw err
               }
               normalizedBaseJson = { ...json }
-              if (firstLine.mode !== "off" && Date.now() < foldSystemUntil) {
-                const folded = withSystemFoldedIntoUser(normalizedBaseJson)
-                if (folded !== normalizedBaseJson) {
-                  json = folded
-                  foldedUpfront = true
-                  changed = true
+              if (firstLine.mode !== "off") {
+                const now = Date.now()
+                if (now < foldSystemUntil) {
+                  const folded = withSystemFoldedIntoUser(json)
+                  if (folded !== json) {
+                    json = folded
+                    foldedUpfront = true
+                    changed = true
+                  }
                 }
-              } else if (firstLine.mode === "always") {
-                // mode=always：用户明确要求「每个请求都换成我填的那句」
-                const forced = withFirstLineInBody(json, firstLine.text)
-                if (forced !== json) {
-                  json = forced
-                  changed = true
+                if (now < muxToolsUntil) {
+                  const muxRes = withToolsMultiplexed(json)
+                  if (muxRes.changed) {
+                    json = muxRes.json
+                    muxedUpfront = muxRes.muxed
+                    toolsCollapsedUpfront = true
+                    changed = true
+                  }
+                }
+                if (!foldedUpfront && firstLine.mode === "always") {
+                  // mode=always：用户明确要求「每个请求都换成我填的那句」
+                  const forced = withFirstLineInBody(json, firstLine.text)
+                  if (forced !== json) {
+                    json = forced
+                    changed = true
+                  }
                 }
               }
             }
@@ -713,7 +808,10 @@ export function loaderHook(input, options = {}) {
           return errorResponse(503, "upstream_unreachable", `连不上 Marvis 网关：${err?.message ?? err}`)
         }
 
-        if (response.ok) return normalizeStreaming(response)
+        if (response.ok) {
+          const streamed = normalizeStreaming(response)
+          return muxedUpfront ? unwrapMultiplexedResponse(streamed) : streamed
+        }
 
         // —— 错误分流：只读 **错误** 的 body（成功响应绝不读，见文件头 ⚠）——
         let text = ""
@@ -756,19 +854,38 @@ export function loaderHook(input, options = {}) {
         if (response.status === 403 && /非法请求|permission_error/i.test(text)) {
           // 一级兜底：把 system 首行换成**用户自己写的那句**（选项「提示词首行替换」；留空 = 内置兜底句）
           // 重试一次。已经是那句就不白试（省一次请求，也不掩盖真问题）。
-          if (firstLine.mode === "blocked" && !foldedUpfront && normalizedBaseJson && systemFirstLine !== firstLine.text) {
+          if (
+            firstLine.mode === "blocked" &&
+            !foldedUpfront &&
+            !toolsCollapsedUpfront &&
+            normalizedBaseJson &&
+            systemFirstLine !== firstLine.text
+          ) {
             const retried = await retryWithFallbackFirstLine(normalizedBaseJson)
             if (retried) return retried
           }
           // 二级兜底：当上游无差别拦截一切非空 system/developer 消息（改首行仍 403）时，
           // 将完整 system/instructions 折叠进第一条 user 的 <system> 块重试一次，成功则开启 30m 前置折叠。
-          if (firstLine.mode !== "off" && !foldedUpfront && normalizedBaseJson) {
+          if (firstLine.mode !== "off" && !foldedUpfront && !toolsCollapsedUpfront && normalizedBaseJson) {
             const foldedRetried = await retryWithFoldedSystem(normalizedBaseJson)
             if (foldedRetried) {
               foldSystemUntil = Date.now() + FOLD_SYSTEM_TTL_MS
               return foldedRetried
             }
           }
+          // 三级兜底：当上游同时拦截 tools.length >= 3（4100406）时，
+          // 折叠 system 并将多工具压成单分发工具重试一次，成功后开启 30m 前置窗口并流式解包响应。
+          if (firstLine.mode !== "off" && !toolsCollapsedUpfront && normalizedBaseJson) {
+            const muxRetried = await retryWithMultiplexedTools(normalizedBaseJson)
+            if (muxRetried) {
+              const until = Date.now() + FOLD_SYSTEM_TTL_MS
+              muxToolsUntil = until
+              if (muxRetried.foldedSystem) foldSystemUntil = until
+              return muxRetried.response
+            }
+          }
+          if (foldedUpfront) foldSystemUntil = 0
+          if (toolsCollapsedUpfront) muxToolsUntil = 0
           return errorResponse(403, "content_filtered", CONTENT_FILTER_HINT)
         }
         // 其余原样透出

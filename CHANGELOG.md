@@ -3,6 +3,14 @@
 > 每个版本一节，**一条一行**，说用户能感知的变化。
 > 格式与规矩见 [UPDATING.md](./UPDATING.md)。
 
+## 0.3.6 — 2026-12-31
+
+**修（上游拦截多工具请求时的三级单工具复用兜底与流式解包）**
+
+- 上游在拦截非空 `system` 之外进一步对 `tools.length >= 3` 返回 `403`（`4100406`「非法请求」）时，自动将多工具目录收入首条 `user` 消息的 `<available_tools>` 静态前缀并折叠为单个原生分发工具重试，开启 30 分钟自适应前置窗口
+- 新增 `TransformStream` 流式与非流式双模响应解包器：思考与正文 token 零缓冲实时透出，`delta.tool_calls`（含单轮并行多工具调用）在 `finish_reason` 前自动还原为真实工具名与参数 JSON
+- `withSystemFoldedIntoUser()` 补齐 `/v1/responses` 数组形态 `input` 的折叠，前置窗口内若再遇 403 自动清零重探
+
 ## 0.3.5 — 2026-12-29
 
 **修（工具 schema 容器递归清洗与 Windows 1.60.38.x 本机导入）**
