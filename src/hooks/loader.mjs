@@ -9,10 +9,13 @@
 // ⚠ 实测：把 UAL 签名头（md5 body+ts+accessKey+nonce）加到模型网关上是**错的** ——
 //   会从 403 风控变成 401 登录态过期。那套只用于 /v3/*。
 
-import { BASE_V1, DEFAULT_MODEL, DISPLAY_BY_SLOT, PROVIDER, canonicalModelId, isUnavailableModel, FIRST_LINE_OPTION_KEY } from "../context.mjs"
+import { createHash } from "node:crypto"
+import { BASE_V1, DEFAULT_MODEL, DISPLAY_BY_SLOT, PROVIDER, PLUGIN_VERSION, canonicalModelId, isUnavailableModel, FIRST_LINE_OPTION_KEY } from "../context.mjs"
 import { llmHeaders } from "../marvis/protocol.mjs"
 import { normalizeTools } from "../marvis/tool-schema.mjs"
 import { withToolsMultiplexed, unwrapMultiplexedResponse } from "../marvis/tool-mux.mjs"
+import { appendSystemBlockToUserMessage, withCleanShell, withIdentityScrubbed } from "../marvis/request-sanitize.mjs"
+import { parseAndSanitizeUpstreamError, recordForbiddenEvidence, summarizeRequestShape } from "../marvis/forbidden-evidence.mjs"
 import { InvalidImageError, normalizeMessages } from "../marvis/images.mjs"
 
 /**
@@ -107,16 +110,82 @@ const CONTENT_FILTER_HINT =
 const FALLBACK_FIRST_LINE = "You are Marvis, Tencent's AI assistant."
 
 /**
- * 内存级 30 分钟自适应标记：一旦证实「首行替换后仍被 403 且将非空 system 折叠进首条 user 返回 200」，
- * 在窗口期内前置折叠，避免 agent 多轮工具循环中每轮先连撞 2 次 403 消耗 uskey；到期自动放开重新探测。
+ * 内存级 30 分钟自适应标记：任一兜底级别在真实 403 后返回 200，即在窗口期内前置启用该级改写，
+ * 避免 agent 多轮工具循环中每轮连撞多次 403 消耗 uskey；到期自动放开重新探测。
  */
 const FOLD_SYSTEM_TTL_MS = 30 * 60 * 1000
+/** 每 caller 请求（跨宿主多账号 failover）的总上游尝试上限，防止 3 账号 × 多级兜底放大 uskey 消耗 */
+export const DEFAULT_RETRY_BUDGET = 6
+const CALLER_BUDGET_TTL_MS = 15 * 1000
+const MAX_CALLER_BUCKETS = 256
+
 let foldSystemUntil = 0
 let muxToolsUntil = 0
+let cleanShellUntil = 0
+let scrubIdentityUntil = 0
+/** @type {Map<string, { callerHash: string, attempts: number, maxAttempts: number, seenAccounts: Set<string>, inFlight: number, expiresAt: number, lastUpstream: any, shortCircuitedAccounts: number }>} */
+const callerRetryBudgets = new Map()
 
 function resetFoldSystemWindow() {
   foldSystemUntil = 0
   muxToolsUntil = 0
+  cleanShellUntil = 0
+  scrubIdentityUntil = 0
+  callerRetryBudgets.clear()
+}
+
+function getFallbackWindowState() {
+  return {
+    foldSystemUntil,
+    muxToolsUntil,
+    cleanShellUntil,
+    scrubIdentityUntil,
+  }
+}
+
+function acquireCallerBudget(url, originalBody, accountKey, maxAttempts) {
+  const now = Date.now()
+  for (const [key, entry] of callerRetryBudgets) {
+    if (now >= entry.expiresAt && entry.inFlight <= 0) {
+      callerRetryBudgets.delete(key)
+    }
+  }
+  if (!originalBody) {
+    return {
+      callerHash: "unhashed",
+      attempts: 0,
+      maxAttempts,
+      seenAccounts: new Set([accountKey]),
+      inFlight: 1,
+      expiresAt: now + CALLER_BUDGET_TTL_MS,
+      lastUpstream: null,
+      shortCircuitedAccounts: 0,
+    }
+  }
+  const callerHash = createHash("sha256").update(`${url}\n${originalBody}`).digest("hex").slice(0, 16)
+  const existing = callerRetryBudgets.get(callerHash)
+  if (existing && now < existing.expiresAt && (existing.inFlight > 0 || !existing.seenAccounts.has(accountKey))) {
+    existing.inFlight += 1
+    existing.seenAccounts.add(accountKey)
+    existing.maxAttempts = Math.min(existing.maxAttempts, maxAttempts)
+    return existing
+  }
+  if (callerRetryBudgets.size >= MAX_CALLER_BUCKETS) {
+    const oldestKey = callerRetryBudgets.keys().next().value
+    if (oldestKey) callerRetryBudgets.delete(oldestKey)
+  }
+  const bucket = {
+    callerHash,
+    attempts: 0,
+    maxAttempts,
+    seenAccounts: new Set([accountKey]),
+    inFlight: 1,
+    expiresAt: now + CALLER_BUDGET_TTL_MS,
+    lastUpstream: null,
+    shortCircuitedAccounts: 0,
+  }
+  callerRetryBudgets.set(callerHash, bucket)
+  return bucket
 }
 
 function extractTextFromContent(content) {
@@ -135,8 +204,9 @@ function extractTextFromContent(content) {
 
 /**
  * 二次兜底：当上游无差别拦截非空 role:"system"/"developer"（改首行仍 403）时，
- * 提取全部 system / developer / instructions 文本，移除非空 system/developer 消息，
- * 并以 `<system>\n...\n</system>\n\n` 折叠进第一条 user 消息头部。
+ *   · 前导 system / developer / instructions 以 `<system>\n...\n</system>\n\n` 折入首条 user 头部；
+ *   · 会话中途（首条 user 之后）出现的 `role:"system"|"developer"` 就地折入紧邻的前一条 user
+ *     （或就地转为 `role:"user"` `<system>...</system>`），保持轮次顺序与首条消息缓存前缀稳定。
  */
 function withSystemFoldedIntoUser(json) {
   if (!json || typeof json !== "object") return json
@@ -161,12 +231,26 @@ function withSystemFoldedIntoUser(json) {
   let restMessages = Array.isArray(out.messages) ? out.messages : null
   if (restMessages) {
     const kept = []
+    let seenFirstUser = false
     for (const msg of restMessages) {
       if (msg && typeof msg === "object" && (msg.role === "system" || msg.role === "developer")) {
         const t = extractTextFromContent(msg.content)
-        if (t) systemChunks.push(t)
         removedRole = true
+        if (!seenFirstUser) {
+          if (t) systemChunks.push(t)
+        } else if (t && t.trim()) {
+          const wrapped = `<system>\n${t.trim()}\n</system>`
+          const prev = kept[kept.length - 1]
+          if (prev && typeof prev === "object" && prev.role === "user") {
+            kept[kept.length - 1] = appendSystemBlockToUserMessage(prev, wrapped, "text")
+          } else {
+            kept.push({ role: "user", content: wrapped })
+          }
+        }
         continue
+      }
+      if (msg && typeof msg === "object" && msg.role === "user") {
+        seenFirstUser = true
       }
       kept.push(msg)
     }
@@ -176,12 +260,26 @@ function withSystemFoldedIntoUser(json) {
   let restInput = !restMessages && Array.isArray(out.input) ? out.input : null
   if (restInput) {
     const kept = []
+    let seenFirstUser = false
     for (const item of restInput) {
       if (item && typeof item === "object" && (item.role === "system" || item.role === "developer")) {
         const t = extractTextFromContent(item.content)
-        if (t) systemChunks.push(t)
         removedRole = true
+        if (!seenFirstUser) {
+          if (t) systemChunks.push(t)
+        } else if (t && t.trim()) {
+          const wrapped = `<system>\n${t.trim()}\n</system>`
+          const prev = kept[kept.length - 1]
+          if (prev && typeof prev === "object" && prev.role === "user") {
+            kept[kept.length - 1] = appendSystemBlockToUserMessage(prev, wrapped, "input_text")
+          } else {
+            kept.push({ role: "user", content: [{ type: "input_text", text: wrapped }] })
+          }
+        }
         continue
+      }
+      if (item && typeof item === "object" && item.role === "user") {
+        seenFirstUser = true
       }
       kept.push(item)
     }
@@ -304,19 +402,25 @@ function firstLineOption(input, options) {
     typeof raw?.text === "string" && raw.text.trim()
       ? raw.text.trim().replace(/\s*\n\s*/g, " ")
       : FALLBACK_FIRST_LINE
-  // 开关：用户的值 → 插件默认。读不到（老 magpie / 抛错）就当默认
+  // 开关：用户的值 → 插件 JSON 选项回退 → 插件默认。读不到（老 magpie / 抛错）就当默认
   const switched = (key, fallback) => {
     try {
       const v = input?.magpie?.option?.(PROVIDER, key)
-      return typeof v === "boolean" ? v : fallback
+      if (typeof v === "boolean") return v
     } catch {
-      return fallback
+      /* 忽略旧宿主异常 */
     }
+    return typeof opts?.[key] === "boolean" ? opts[key] : fallback
   }
   const always = switched("first_line_always", false)
   const blocked = switched("first_line_fallback", true)
   const mode = always ? "always" : blocked ? "blocked" : "off"
-  return { mode, text }
+  const cleanShell = mode !== "off" && switched("clean_shell_fallback", true)
+  const scrubIdentity = mode !== "off" && switched("scrub_identity_fallback", true)
+  const rawBudget = Number(opts?.retryBudget ?? opts?.maxUpstreamAttempts ?? opts?.retry_budget)
+  const retryBudget =
+    Number.isInteger(rawBudget) && rawBudget >= 1 ? Math.min(rawBudget, 16) : DEFAULT_RETRY_BUDGET
+  return { mode, text, cleanShell, scrubIdentity, retryBudget }
 }
 
 /**
@@ -334,11 +438,27 @@ function withFirstLine(messages, text) {
   let touched = false
   const out = messages.map((message) => {
     if (touched) return message
-    if (!message || typeof message !== "object") return message
-    if (message.role !== "system" || typeof message.content !== "string") return message
-    touched = true
-    const line = firstLineOf(message.content)
-    return { ...message, content: text + message.content.slice(line.length) }
+    if (!message || typeof message !== "object" || message.role !== "system") return message
+    if (typeof message.content === "string") {
+      touched = true
+      const line = firstLineOf(message.content)
+      return { ...message, content: text + message.content.slice(line.length) }
+    }
+    if (Array.isArray(message.content)) {
+      let blockDone = false
+      const blocks = message.content.map((block) => {
+        if (blockDone || !block || typeof block !== "object") return block
+        if (block.type !== "text" || typeof block.text !== "string") return block
+        blockDone = true
+        const line = firstLineOf(block.text)
+        return { ...block, text: text + block.text.slice(line.length) }
+      })
+      if (blockDone) {
+        touched = true
+        return { ...message, content: blocks }
+      }
+    }
+    return message
   })
   return touched ? out : messages
 }
@@ -623,66 +743,15 @@ export function loaderHook(input, options = {}) {
         }
 
         /**
-         * 403 兜底：把首行换成兜底句，**重试一次**。
-         * 成功返回规范化后的响应；失败返回 null（落回统一诊断，不把第二次的错误文本当结果）。
-         */
-        const retryWithFallbackFirstLine = async (json) => {
-          const next = withFirstLineInBody(json, firstLine.text)
-          if (next === json) return null // 三处都找不到 system 文本，无从下手
-          try {
-            const retry = await callUpstream(JSON.stringify(next))
-            return retry.ok ? normalizeStreaming(retry) : null
-          } catch {
-            return null
-          }
-        }
-
-        /**
-         * 403 二次兜底：当上游无差别拦截一切非空 system/developer 消息（首行替换仍 403）时，
-         * 将完整 system/instructions 折叠进第一条 user 的 <system>...</system> 块重试一次。
-         */
-        const retryWithFoldedSystem = async (json) => {
-          const next = withSystemFoldedIntoUser(json)
-          if (next === json) return null
-          try {
-            const retry = await callUpstream(JSON.stringify(next))
-            return retry.ok ? normalizeStreaming(retry) : null
-          } catch {
-            return null
-          }
-        }
-
-        /**
-         * 403 三次兜底：当上游同时拦截多工具数组（tools.length >= 3 → 4100406）时，
-         * 在折叠 system 的基础上把工具目录收入 <available_tools> 并压成单分发工具重试一次，
-         * 成功后透明解包流式/非流式 tool_calls。
-         */
-        const retryWithMultiplexedTools = async (json) => {
-          const folded = withSystemFoldedIntoUser(json)
-          const muxRes = withToolsMultiplexed(folded)
-          if (!muxRes.changed) return null
-          try {
-            const retry = await callUpstream(JSON.stringify(muxRes.json))
-            if (!retry.ok) return null
-            const streamed = normalizeStreaming(retry)
-            return {
-              response: muxRes.muxed ? unwrapMultiplexedResponse(streamed) : streamed,
-              foldedSystem: folded !== json,
-            }
-          } catch {
-            return null
-          }
-        }
-
-        /**
          * 上下文超限兜底：把 `main-auto` 换成 `deepseek-v4-pro-external` **重试一次**。
          *
          * 只在这两个条件同时成立时走：上游回 3000100、请求模型归一后就是 `main-auto`。
          * 其他模型不动（用户明确选的槽位不该被偷偷换掉），重试失败也把原始 400 交回去。
          * body 从**改写后的**字符串重建，工具 schema 归一与首行替换都带上。
          */
-        const retryWithLargerContext = async () => {
+        const retryWithLargerContext = async (budget) => {
           if (typeof body !== "string") return null
+          if (budget && budget.attempts >= budget.maxAttempts) return null
           let json
           try {
             json = JSON.parse(body)
@@ -691,6 +760,7 @@ export function loaderHook(input, options = {}) {
           }
           if (canonicalModelId(json?.model) !== DEFAULT_MODEL) return null
           try {
+            if (budget) budget.attempts += 1
             const retry = await callUpstream(JSON.stringify({ ...json, model: LARGE_CONTEXT_MODEL }))
             if (!retry.ok) return null
             const streamed = normalizeStreaming(retry)
@@ -709,7 +779,7 @@ export function loaderHook(input, options = {}) {
         let unavailableModel = null
         /** 请求体里的 system 首行 —— 403 兜底重试拿它比「是不是已经是用户那句」 */
         let systemFirstLine = ""
-        /** 归一后、首行改写前的基准请求体 —— 供 403 一级/二级兜底重试使用 */
+        /** 归一后、首行改写前的基准请求体 —— 供 403 多级兜底重试使用 */
         let normalizedBaseJson = null
         /** 本次请求是否已在前置窗口期内直接将 system 折叠进 user */
         let foldedUpfront = false
@@ -717,6 +787,10 @@ export function loaderHook(input, options = {}) {
         let muxedUpfront = false
         /** 本次请求是否已在前置窗口期内应用过工具数组收缩（含 tool_choice 单工具裁剪） */
         let toolsCollapsedUpfront = false
+        /** 本次请求是否已在前置窗口期内剥离过非官方外壳字段（L4） */
+        let cleanShellUpfront = false
+        /** 本次请求是否已在前置窗口期内清洗过折叠文本第三方身份词（L5） */
+        let scrubIdentityUpfront = false
         if (typeof body === "string") {
           // 只做标记，不改 body —— 命中与否只影响错误文案
           systemFirstLine = systemFirstLineOf(originalBody)
@@ -779,7 +853,23 @@ export function loaderHook(input, options = {}) {
                     changed = true
                   }
                 }
-                if (!foldedUpfront && firstLine.mode === "always") {
+                if (firstLine.cleanShell && now < cleanShellUntil) {
+                  const cleanRes = withCleanShell(json)
+                  if (cleanRes.changed) {
+                    json = cleanRes.json
+                    cleanShellUpfront = true
+                    changed = true
+                  }
+                }
+                if (firstLine.scrubIdentity && now < scrubIdentityUntil) {
+                  const scrubRes = withIdentityScrubbed(json, { fallbackFirstLine: firstLine.text })
+                  if (scrubRes.changed) {
+                    json = scrubRes.json
+                    scrubIdentityUpfront = true
+                    changed = true
+                  }
+                }
+                if (!foldedUpfront && !scrubIdentityUpfront && firstLine.mode === "always") {
                   // mode=always：用户明确要求「每个请求都换成我填的那句」
                   const forced = withFirstLineInBody(json, firstLine.text)
                   if (forced !== json) {
@@ -798,104 +888,316 @@ export function loaderHook(input, options = {}) {
           return modelUnavailableResponse(unavailableModel)
         }
 
-        let response
+        let endpointPath = "/v1/chat/completions"
         try {
-          response = await callUpstream(body)
-        } catch (err) {
-          if (err instanceof HeaderUnavailable) {
-            return errorResponse(503, "header_unavailable", `请求头构造失败：${err.message}`)
-          }
-          return errorResponse(503, "upstream_unreachable", `连不上 Marvis 网关：${err?.message ?? err}`)
-        }
-
-        if (response.ok) {
-          const streamed = normalizeStreaming(response)
-          return muxedUpfront ? unwrapMultiplexedResponse(streamed) : streamed
-        }
-
-        // —— 错误分流：只读 **错误** 的 body（成功响应绝不读，见文件头 ⚠）——
-        let text = ""
-        try {
-          text = await response.clone().text()
+          endpointPath = new URL(url).pathname
         } catch {
-          /* 读不出来就按状态码判 */
+          endpointPath = String(url).split("?", 1)[0].slice(0, 80)
         }
 
-        if (AUTH_EXPIRED.test(text) || response.status === 401) {
-          return errorResponse(401, "sign_in_expired", "Marvis 登录态已过期，请重新登录。", {
-            "X-Magpie-Sign-In": "expired",
-          })
-        }
-        if (RISK_BLOCK.test(text)) {
-          // 风控可重试：换新 uskey 就能过，交给宿主重试
-          return errorResponse(
-            503,
-            "risk_blocked",
-            "上游风控拦截：uskey 没有按本次请求上下文用 Beacon SDK 现签（不是登录失效，也不是密钥错）。"
-              + "请把官方客户端的 beacon_wrapper.dll / beacon_sdk.dll / qimei.dll 放到插件 native/，并编译 beacon_shim.dll。"
-              + "没有这套 DLL 时插件只能发随机 uskey，上游会一直返回 4100404，重试没用，换账号没用。"
-              + `原始返回：${text.slice(0, 300)}`,
-          )
-        }
-        // 主槽位上下文不够（工具场景 ≈128k）：换 antidowngrade 槽位重发一次。
-        // 必须在 MODEL_ISSUE / 通用透传之前 —— 后面两者都会把 400 直接交给调用方。
-        if (response.status === 400 && CONTEXT_LIMIT.test(text)) {
-          const retried = await retryWithLargerContext()
-          if (retried) return retried
-        }
-        if (MODEL_ISSUE.test(text) || response.status === 404) {
-          // 模型级错误 → 404，只搁置这个模型，不打死账号（AGENTS 坑 6）
-          return errorResponse(404, "model_unavailable", `该模型在当前账号不可用：${text.slice(0, 300)}`)
-        }
-        // ⚠ 403 +「非法请求」一律按内容过滤处理，**不再看是否命中已知指纹**。
-        //   理由：上游的指纹在持续扩大（英文 → 中文 → 还没见过的写法），按指纹判定永远漏；
-        //   而 403 + 这个组合目前只出现在内容过滤上（模型无权限是 400「无效模型id」）。
-        //   宁可多给一句「进群」，也不要把人甩回宿主那句「API 密钥无效」。
-        if (response.status === 403 && /非法请求|permission_error/i.test(text)) {
-          // 一级兜底：把 system 首行换成**用户自己写的那句**（选项「提示词首行替换」；留空 = 内置兜底句）
-          // 重试一次。已经是那句就不白试（省一次请求，也不掩盖真问题）。
-          if (
-            firstLine.mode === "blocked" &&
-            !foldedUpfront &&
-            !toolsCollapsedUpfront &&
-            normalizedBaseJson &&
-            systemFirstLine !== firstLine.text
-          ) {
-            const retried = await retryWithFallbackFirstLine(normalizedBaseJson)
+        const upfrontWindows = []
+        if (foldedUpfront) upfrontWindows.push("L2_fold_system")
+        if (toolsCollapsedUpfront) upfrontWindows.push("L3_mux_tools")
+        if (cleanShellUpfront) upfrontWindows.push("L4_clean_shell")
+        if (scrubIdentityUpfront) upfrontWindows.push("L5_scrub_identity")
+
+        const budget = acquireCallerBudget(url, originalBody, creds.openid, firstLine.retryBudget)
+        try {
+          // 跨账号 failover 预算闸门：同一 caller 请求若前序账号已耗尽总尝试预算，直接短路回 403，不再消耗新 uskey
+          if (budget.attempts >= budget.maxAttempts) {
+            budget.shortCircuitedAccounts += 1
+            recordForbiddenEvidence(
+              {
+                at: new Date().toISOString(),
+                pluginVersion: PLUGIN_VERSION,
+                endpoint: endpointPath,
+                model: String(normalizedBaseJson?.model ?? ""),
+                upfrontWindows,
+                requestShape: summarizeRequestShape(normalizedBaseJson),
+                budget: {
+                  callerHash: budget.callerHash,
+                  used: budget.attempts,
+                  max: budget.maxAttempts,
+                  exhausted: true,
+                  accountIndex: budget.seenAccounts.size,
+                  shortCircuitedAccounts: budget.shortCircuitedAccounts,
+                },
+                attempts: [{ level: "L0_initial", skipped: true, skipReason: "budget_exhausted" }],
+                finalUpstream: budget.lastUpstream,
+              },
+              options,
+            )
+            return errorResponse(403, "content_filtered", CONTENT_FILTER_HINT)
+          }
+
+          let response
+          try {
+            budget.attempts += 1
+            response = await callUpstream(body)
+          } catch (err) {
+            if (err instanceof HeaderUnavailable) {
+              return errorResponse(503, "header_unavailable", `请求头构造失败：${err.message}`)
+            }
+            return errorResponse(503, "upstream_unreachable", `连不上 Marvis 网关：${err?.message ?? err}`)
+          }
+
+          if (response.ok) {
+            const streamed = normalizeStreaming(response)
+            return muxedUpfront ? unwrapMultiplexedResponse(streamed) : streamed
+          }
+
+          // —— 错误分流：只读 **错误** 的 body（成功响应绝不读，见文件头 ⚠）——
+          let text = ""
+          try {
+            text = await response.clone().text()
+          } catch {
+            /* 读不出来就按状态码判 */
+          }
+
+          if (AUTH_EXPIRED.test(text) || response.status === 401) {
+            return errorResponse(401, "sign_in_expired", "Marvis 登录态已过期，请重新登录。", {
+              "X-Magpie-Sign-In": "expired",
+            })
+          }
+          if (RISK_BLOCK.test(text)) {
+            // 风控可重试：换新 uskey 就能过，交给宿主重试
+            return errorResponse(
+              503,
+              "risk_blocked",
+              "上游风控拦截：uskey 没有按本次请求上下文用 Beacon SDK 现签（不是登录失效，也不是密钥错）。"
+                + "请把官方客户端的 beacon_wrapper.dll / beacon_sdk.dll / qimei.dll 放到插件 native/，并编译 beacon_shim.dll。"
+                + "没有这套 DLL 时插件只能发随机 uskey，上游会一直返回 4100404，重试没用，换账号没用。"
+                + `原始返回：${text.slice(0, 300)}`,
+            )
+          }
+          // 主槽位上下文不够（工具场景 ≈128k）：换 antidowngrade 槽位重发一次。
+          // 必须在 MODEL_ISSUE / 通用透传之前 —— 后面两者都会把 400 直接交给调用方。
+          if (response.status === 400 && CONTEXT_LIMIT.test(text)) {
+            const retried = await retryWithLargerContext(budget)
             if (retried) return retried
           }
-          // 二级兜底：当上游无差别拦截一切非空 system/developer 消息（改首行仍 403）时，
-          // 将完整 system/instructions 折叠进第一条 user 的 <system> 块重试一次，成功则开启 30m 前置折叠。
-          if (firstLine.mode !== "off" && !foldedUpfront && !toolsCollapsedUpfront && normalizedBaseJson) {
-            const foldedRetried = await retryWithFoldedSystem(normalizedBaseJson)
-            if (foldedRetried) {
-              foldSystemUntil = Date.now() + FOLD_SYSTEM_TTL_MS
-              return foldedRetried
-            }
+          if (MODEL_ISSUE.test(text) || response.status === 404) {
+            // 模型级错误 → 404，只搁置这个模型，不打死账号（AGENTS 坑 6）
+            return errorResponse(404, "model_unavailable", `该模型在当前账号不可用：${text.slice(0, 300)}`)
           }
-          // 三级兜底：当上游同时拦截 tools.length >= 3（4100406）时，
-          // 折叠 system 并将多工具压成单分发工具重试一次，成功后开启 30m 前置窗口并流式解包响应。
-          if (firstLine.mode !== "off" && !toolsCollapsedUpfront && normalizedBaseJson) {
-            const muxRetried = await retryWithMultiplexedTools(normalizedBaseJson)
-            if (muxRetried) {
+          // ⚠ 403 +「非法请求」一律按内容过滤处理，**不再看是否命中已知指纹**。
+          //   理由：上游的指纹在持续扩大（英文 → 中文 → 还没见过的写法），按指纹判定永远漏；
+          //   而 403 + 这个组合目前只出现在内容过滤上（模型无权限是 400「无效模型id」）。
+          //   宁可多给一句「进群」，也不要把人甩回宿主那句「API 密钥无效」。
+          if (response.status === 403 && /非法请求|permission_error/i.test(text)) {
+            const initialDiag = parseAndSanitizeUpstreamError(response.status, text)
+            let finalUpstream = initialDiag
+            budget.lastUpstream = initialDiag
+            /** @type {Array<Record<string, any>>} */
+            const attemptLog = [{ level: "L0_initial", upfrontWindows, ...initialDiag }]
+
+            /**
+             * 执行单级 403 兜底尝试：统一受 caller 重试预算约束，并记录每级的脱敏响应或跳过原因。
+             * @param {string} level
+             * @param {() => { json?: any, changed: boolean, muxed?: boolean, skipReason?: string, [k: string]: any }} buildCandidate
+             */
+            const runFallbackLevel = async (level, buildCandidate) => {
+              const candidate = buildCandidate()
+              if (!candidate || !candidate.changed) {
+                attemptLog.push({ level, skipped: true, skipReason: candidate?.skipReason ?? "no_change" })
+                return null
+              }
+              if (budget.attempts >= budget.maxAttempts) {
+                attemptLog.push({ level, skipped: true, skipReason: "budget_exhausted" })
+                return null
+              }
+              budget.attempts += 1
+              try {
+                const retry = await callUpstream(JSON.stringify(candidate.json))
+                if (retry.ok) {
+                  const streamed = normalizeStreaming(retry)
+                  return {
+                    response: candidate.muxed ? unwrapMultiplexedResponse(streamed) : streamed,
+                    meta: candidate,
+                  }
+                }
+                let retryText = ""
+                try {
+                  retryText = await retry.clone().text()
+                } catch {
+                  /* ignore */
+                }
+                const diag = parseAndSanitizeUpstreamError(retry.status, retryText)
+                attemptLog.push({ level, ...diag })
+                finalUpstream = diag
+                budget.lastUpstream = diag
+                return null
+              } catch (err) {
+                const diag = parseAndSanitizeUpstreamError("network_error", String(err?.message ?? err))
+                attemptLog.push({ level, ...diag })
+                return null
+              }
+            }
+
+            // L1：换 system 首行（仅在未开启任何前置折叠窗口、且当前首行不同于兜底句时试一次）
+            const l1Res = await runFallbackLevel("L1_first_line", () => {
+              if (firstLine.mode !== "blocked") {
+                return { changed: false, skipReason: firstLine.mode === "off" ? "disabled" : "always_mode" }
+              }
+              if (foldedUpfront || toolsCollapsedUpfront || cleanShellUpfront || scrubIdentityUpfront) {
+                return { changed: false, skipReason: "upfront_active" }
+              }
+              if (!normalizedBaseJson || systemFirstLine === firstLine.text) {
+                return { changed: false, skipReason: "already_matching_or_no_system" }
+              }
+              const next = withFirstLineInBody(normalizedBaseJson, firstLine.text)
+              return { json: next, changed: next !== normalizedBaseJson, muxed: false }
+            })
+            if (l1Res) return l1Res.response
+
+            // L2：折叠前导与会话中途 system/developer/instructions 到 user 消息 <system> 块
+            const l2Res = await runFallbackLevel("L2_fold_system", () => {
+              if (firstLine.mode === "off") return { changed: false, skipReason: "disabled" }
+              if (foldedUpfront || toolsCollapsedUpfront || cleanShellUpfront || scrubIdentityUpfront) {
+                return { changed: false, skipReason: "upfront_active" }
+              }
+              if (!normalizedBaseJson) return { changed: false, skipReason: "no_json" }
+              const next = withSystemFoldedIntoUser(normalizedBaseJson)
+              return { json: next, changed: next !== normalizedBaseJson, muxed: false }
+            })
+            if (l2Res) {
+              foldSystemUntil = Date.now() + FOLD_SYSTEM_TTL_MS
+              return l2Res.response
+            }
+
+            // L3：折叠 system + 多工具（>=3）收入 <available_tools> 并压成单原生分发工具
+            const l3Res = await runFallbackLevel("L3_mux_tools", () => {
+              if (firstLine.mode === "off") return { changed: false, skipReason: "disabled" }
+              if (toolsCollapsedUpfront || cleanShellUpfront || scrubIdentityUpfront) {
+                return { changed: false, skipReason: "upfront_active" }
+              }
+              if (!normalizedBaseJson) return { changed: false, skipReason: "no_json" }
+              const folded = withSystemFoldedIntoUser(normalizedBaseJson)
+              const muxRes = withToolsMultiplexed(folded)
+              return {
+                json: muxRes.json,
+                changed: muxRes.changed,
+                muxed: muxRes.muxed,
+                foldedSystem: folded !== normalizedBaseJson,
+              }
+            })
+            if (l3Res) {
               const until = Date.now() + FOLD_SYSTEM_TTL_MS
               muxToolsUntil = until
-              if (muxRetried.foldedSystem) foldSystemUntil = until
-              return muxRetried.response
+              if (l3Res.meta.foldedSystem) foldSystemUntil = until
+              return l3Res.response
             }
+
+            // L4：外壳清理 —— 在折叠 system + 工具复用基础上剥离 metadata / thinking / output_config / reasoning_effort / cache_control 等非官方字段
+            const l4Res = await runFallbackLevel("L4_clean_shell", () => {
+              if (!firstLine.cleanShell) return { changed: false, skipReason: "disabled" }
+              if (scrubIdentityUpfront) return { changed: false, skipReason: "upfront_active" }
+              if (!normalizedBaseJson) return { changed: false, skipReason: "no_json" }
+              const folded = withSystemFoldedIntoUser(normalizedBaseJson)
+              const foldedChanged = folded !== normalizedBaseJson
+              const muxRes = withToolsMultiplexed(folded)
+              const cleanRes = withCleanShell(muxRes.json)
+              const advancesBeyondUpfront =
+                (cleanRes.changed && !cleanShellUpfront) ||
+                (cleanShellUpfront && ((foldedChanged && !foldedUpfront) || (muxRes.changed && !toolsCollapsedUpfront)))
+              if (!advancesBeyondUpfront) {
+                return { changed: false, skipReason: cleanShellUpfront ? "upfront_active" : "no_change" }
+              }
+              return {
+                json: cleanRes.json,
+                changed: true,
+                muxed: muxRes.muxed,
+                muxChanged: muxRes.changed,
+                cleanChanged: cleanRes.changed,
+                foldedSystem: foldedChanged,
+              }
+            })
+            if (l4Res) {
+              const until = Date.now() + FOLD_SYSTEM_TTL_MS
+              if (l4Res.meta.cleanChanged) cleanShellUntil = until
+              if (l4Res.meta.muxChanged) muxToolsUntil = until
+              if (l4Res.meta.foldedSystem) foldSystemUntil = until
+              return l4Res.response
+            }
+
+            // L5：折叠文本身份词清洗 —— 替换 <system> / <system-reminder> / <available_tools> 描述中的第三方身份句与品牌名（严禁 L6 丢 system、严禁 L7 删减工具目录）
+            const l5Res = await runFallbackLevel("L5_scrub_identity", () => {
+              if (!firstLine.scrubIdentity) return { changed: false, skipReason: "disabled" }
+              if (!normalizedBaseJson) return { changed: false, skipReason: "no_json" }
+              const folded = withSystemFoldedIntoUser(normalizedBaseJson)
+              const foldedChanged = folded !== normalizedBaseJson
+              const muxRes = withToolsMultiplexed(folded)
+              const cleanRes = firstLine.cleanShell
+                ? withCleanShell(muxRes.json)
+                : { json: muxRes.json, changed: false }
+              const scrubRes = withIdentityScrubbed(cleanRes.json, { fallbackFirstLine: firstLine.text })
+              const advancesBeyondUpfront =
+                (scrubRes.changed && !scrubIdentityUpfront) ||
+                (scrubIdentityUpfront &&
+                  ((foldedChanged && !foldedUpfront) ||
+                    (muxRes.changed && !toolsCollapsedUpfront) ||
+                    (cleanRes.changed && !cleanShellUpfront)))
+              if (!advancesBeyondUpfront) {
+                return { changed: false, skipReason: scrubIdentityUpfront ? "upfront_active" : "no_change" }
+              }
+              return {
+                json: scrubRes.json,
+                changed: true,
+                muxed: muxRes.muxed,
+                muxChanged: muxRes.changed,
+                cleanChanged: cleanRes.changed,
+                scrubChanged: scrubRes.changed,
+                foldedSystem: foldedChanged,
+              }
+            })
+            if (l5Res) {
+              const until = Date.now() + FOLD_SYSTEM_TTL_MS
+              if (l5Res.meta.scrubChanged) scrubIdentityUntil = until
+              if (l5Res.meta.cleanChanged) cleanShellUntil = until
+              if (l5Res.meta.muxChanged) muxToolsUntil = until
+              if (l5Res.meta.foldedSystem) foldSystemUntil = until
+              return l5Res.response
+            }
+
+            if (foldedUpfront) foldSystemUntil = 0
+            if (toolsCollapsedUpfront) muxToolsUntil = 0
+            if (cleanShellUpfront) cleanShellUntil = 0
+            if (scrubIdentityUpfront) scrubIdentityUntil = 0
+
+            recordForbiddenEvidence(
+              {
+                at: new Date().toISOString(),
+                pluginVersion: PLUGIN_VERSION,
+                endpoint: endpointPath,
+                model: String(normalizedBaseJson?.model ?? ""),
+                upfrontWindows,
+                requestShape: summarizeRequestShape(normalizedBaseJson),
+                budget: {
+                  callerHash: budget.callerHash,
+                  used: budget.attempts,
+                  max: budget.maxAttempts,
+                  exhausted: budget.attempts >= budget.maxAttempts,
+                  accountIndex: budget.seenAccounts.size,
+                  shortCircuitedAccounts: budget.shortCircuitedAccounts,
+                },
+                attempts: attemptLog,
+                finalUpstream,
+              },
+              options,
+            )
+            return errorResponse(403, "content_filtered", CONTENT_FILTER_HINT)
           }
-          if (foldedUpfront) foldSystemUntil = 0
-          if (toolsCollapsedUpfront) muxToolsUntil = 0
-          return errorResponse(403, "content_filtered", CONTENT_FILTER_HINT)
+          // 其余原样透出
+          return new Response(text || null, {
+            status: response.status,
+            headers: response.headers,
+          })
+        } finally {
+          budget.inFlight = Math.max(0, budget.inFlight - 1)
         }
-        // 其余原样透出
-        return new Response(text || null, {
-          status: response.status,
-          headers: response.headers,
-        })
       },
     }
   }
 }
 
-export { DEFAULT_MODEL, credsOf, withSystemFoldedIntoUser, resetFoldSystemWindow }
+export { DEFAULT_MODEL, credsOf, withSystemFoldedIntoUser, resetFoldSystemWindow, getFallbackWindowState }

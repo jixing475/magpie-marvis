@@ -23,11 +23,16 @@ import { authHooks } from "../src/auth.mjs"
 const OPTION_KEY = /^[a-z0-9_-]{1,40}$/
 const MAX_OPTIONS = 16
 
-test("auth.options 里确实带着这两个开关（卡片上才有一行可点）", () => {
+test("auth.options 里确实带着这四个开关（卡片上才有一行可点）", () => {
   const auth = authHooks({}, {})
   assert.ok(Array.isArray(auth.options), "auth.options 必须是数组，否则 magpie 一个开关都不画")
   const keys = auth.options.map((o) => o.key)
-  assert.deepEqual(keys, ["first_line_fallback", "first_line_always"])
+  assert.deepEqual(keys, [
+    "first_line_fallback",
+    "first_line_always",
+    "clean_shell_fallback",
+    "scrub_identity_fallback",
+  ])
   assert.equal(PLUGIN_OPTIONS, auth.options, "同一份声明，别在别处再抄一遍")
 })
 
@@ -92,9 +97,11 @@ test("两个开关都要置顶（placement: \"top\"）—— 排在路由/模型
   }
 })
 
-test("默认值就是「被拦才兜底」：fallback 开、always 关", () => {
+test("默认值就是「被拦才兜底」：fallback / L4 / L5 开、always 关", () => {
   const byKey = Object.fromEntries(PLUGIN_OPTIONS.map((o) => [o.key, o]))
   assert.equal(byKey.first_line_fallback.default, true, "默认要能在没配置时救回 403")
   assert.equal(byKey.first_line_always.default, false, "默认不能改写所有请求")
+  assert.equal(byKey.clean_shell_fallback.default, true, "默认在 403 后开启 L4 外壳清理兜底")
+  assert.equal(byKey.scrub_identity_fallback.default, true, "默认在 403 后开启 L5 身份词清洗兜底")
   assert.ok(byKey.first_line_always.confirm, "always 会改掉每个请求，值得一次二次确认")
 })

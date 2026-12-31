@@ -13,6 +13,9 @@
 /** 厂商 id：agent 用 `<id>/<model>` 命名 */
 export const PROVIDER = "marvis"
 
+/** 当前插件版本（供本地 403 脱敏观测证据标注版本） */
+export const PLUGIN_VERSION = "0.3.7"
+
 /** 卡片上显示的供应商名：必须 <中文> <English> */
 export const PROVIDER_NAME = "腾讯 Marvis TENCENT"
 
@@ -193,6 +196,26 @@ export const PLUGIN_OPTIONS = Object.freeze([
     confirms: {
       zh: "之后每个请求的 system 首行都会被换掉，包括本来能正常通过的那些。",
     },
+  }),
+  Object.freeze({
+    key: "clean_shell_fallback",
+    label: "Strip unofficial top-level fields on 403 (L4 fallback)",
+    labels: {
+      zh: "403 时剥离非官方外壳字段（L4 兜底）",
+      "zh-TW": "403 時剝離非官方外殼欄位（L4 兜底）",
+    },
+    default: true,
+    placement: "top",
+  }),
+  Object.freeze({
+    key: "scrub_identity_fallback",
+    label: "Scrub third-party identity terms on 403 (L5 fallback)",
+    labels: {
+      zh: "403 时清洗折叠文本身份词（L5 兜底）",
+      "zh-TW": "403 時清洗折疊文本身份詞（L5 兜底）",
+    },
+    default: true,
+    placement: "top",
   }),
 ])
 

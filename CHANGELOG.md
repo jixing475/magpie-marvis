@@ -3,6 +3,16 @@
 > 每个版本一节，**一条一行**，说用户能感知的变化。
 > 格式与规矩见 [UPDATING.md](./UPDATING.md)。
 
+## 0.3.7 — 2027-01-01
+
+**修（新型 403/4100406 外壳与折叠身份词兜底、重试预算及脱敏观测落盘）**
+
+- 新增 L4 外壳清理兜底（`clean_shell_fallback`，默认开）：在 403（`4100406`「非法请求」）仍持续时剥离 `metadata` / `thinking` / `output_config` / `reasoning_effort` / `user` / `cache_control` 等非官方客户端字段，成功即启用 30 分钟粘性前置窗口
+- 新增 L5 折叠文本身份词清洗兜底（`scrub_identity_fallback`，默认开）：在 L4 仍被拒时将折叠 `<system>`、`<system-reminder>` 与 `<available_tools>` 描述中的第三方身份句与品牌名（Claude Code / Anthropic / Claude Agent SDK 等）替换为中性表述，完整保留 `<system>` 指令、工具名、参数 schema 与磁盘文件名（如 `CLAUDE.md`）
+- `withSystemFoldedIntoUser()` 对首条 `user` 之后出现的会话中途 `role: "system" | "developer"` 消息改为按轮次就地折入紧邻 `user` 的 `<system>` 块，不再跨轮上提到首条消息破坏缓存前缀与时序
+- 新增跨账号每 caller 请求重试预算（默认上限 6 次，可通过 `retryBudget` 配置）：防止多账号 failover × 多级兜底放大一次性 `uskey` 消耗与风控面
+- 最终 403 时向 `~/.cache/magpie/marvis-403-evidence.json` 原子写入脱敏诊断记录（上游原始 status/code/脱敏片段、请求结构画像、L0–L5 每级结果与预算消耗，不含凭据与会话正文）
+
 ## 0.3.6 — 2026-12-31
 
 **修（上游拦截多工具请求时的三级单工具复用兜底与流式解包）**
