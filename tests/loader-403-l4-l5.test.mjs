@@ -461,7 +461,12 @@ test("自定义 retryBudget=3 时，单次请求最多出网 3 次（L3/L4/L5 �
     assert.equal(saved.latest.budget.max, 3)
     assert.equal(saved.latest.budget.exhausted, true)
     const skippedByBudget = saved.latest.attempts.filter((a) => a.skipReason === "budget_exhausted").map((a) => a.level)
-    assert.deepEqual(skippedByBudget, ["L3_mux_tools", "L4_clean_shell", "L5_scrub_identity"])
+    assert.deepEqual(skippedByBudget, [
+      "L3_mux_tools",
+      "L4_clean_shell",
+      "L5_scrub_identity",
+      "L5b_marvis_envelope",
+    ])
   } finally {
     s.restore()
   }
@@ -507,7 +512,7 @@ test("403 观测落盘与强脱敏：记录上游 status/code/各级结果，且
     const saved = JSON.parse(rawSaved)
 
     // 结构与状态码完整性断言
-    assert.equal(saved.latest.pluginVersion, "0.3.7")
+    assert.equal(saved.latest.pluginVersion, "0.3.8")
     assert.equal(saved.latest.endpoint, "/v1/chat/completions")
     assert.equal(saved.latest.finalUpstream.status, 403)
     assert.equal(saved.latest.finalUpstream.upstreamCode, 4100406)
@@ -524,6 +529,7 @@ test("403 观测落盘与强脱敏：记录上游 status/code/各级结果，且
         "L3_mux_tools",
         "L4_clean_shell",
         "L5_scrub_identity",
+        "L5b_marvis_envelope",
       ],
     )
 

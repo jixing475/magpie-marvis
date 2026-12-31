@@ -14,7 +14,7 @@
 export const PROVIDER = "marvis"
 
 /** 当前插件版本（供本地 403 脱敏观测证据标注版本） */
-export const PLUGIN_VERSION = "0.3.7"
+export const PLUGIN_VERSION = "0.3.8"
 
 /** 卡片上显示的供应商名：必须 <中文> <English> */
 export const PROVIDER_NAME = "腾讯 Marvis TENCENT"
@@ -213,6 +213,16 @@ export const PLUGIN_OPTIONS = Object.freeze([
     labels: {
       zh: "403 时清洗折叠文本身份词（L5 兜底）",
       "zh-TW": "403 時清洗折疊文本身份詞（L5 兜底）",
+    },
+    default: true,
+    placement: "top",
+  }),
+  Object.freeze({
+    key: "marvis_envelope_fallback",
+    label: "Normalize envelope & anchor system on 403 (L5b)",
+    labels: {
+      zh: "403 时启用官方信封兜底（L5b）",
+      "zh-TW": "403 時啟用官方信封兜底（L5b）",
     },
     default: true,
     placement: "top",
