@@ -16,11 +16,12 @@
 const DEFAULT_FALLBACK_FIRST_LINE = "You are Marvis, Tencent's AI assistant."
 
 /**
- * Marvis `/v1/chat/completions`（及单测直接喂入的 messages / responses 形状）允许保留的标准顶层字段。
+ * 各协议端点允许保留的标准顶层字段 —— **按端点分开**，不能共用一张表。
  *
- * 其余客户端扩展/追踪字段（`metadata`、`user`、`thinking`、`output_config`、`reasoning_effort`、
- * `reasoning`、`context_management`、`anthropic_version`、`betas`、`service_tier`、`store`、
- * `prompt_cache_key`、`safety_identifier`、`container`、`mcp_servers` 等）在 L4 一律剥离。
+ * 0.3.7 的单表把 Anthropic `/v1/messages` 的 `thinking` / `output_config`（结构化输出与 effort）/
+ * `stop_sequences` / `top_k`，以及 OpenAI `/v1/responses` 的 `reasoning` / `text`（含 `text.format`）
+ * 当成非官方字段在 L4 一并剥掉了。L4 的职责是剥掉**真正的客户端扩展外壳**（`cache_control`、
+ * 追踪/元数据扩展、非本协议的包装键），不是删掉协议本身的官方能力字段。
  */
 export const OFFICIAL_TOP_KEYS = new Set([
   "model",
@@ -43,12 +44,95 @@ export const OFFICIAL_TOP_KEYS = new Set([
   "logit_bias",
   "logprobs",
   "top_logprobs",
-  // 保留未折叠场景下 /v1/messages 与 /v1/responses 的核心输入键
+  // 保留未折叠场景下的核心输入键
   "system",
   "instructions",
   "input",
   "max_output_tokens",
 ])
+
+/** Anthropic `/v1/messages` 官方顶层字段（不含 `cache_control` 等非顶层扩展） */
+export const OFFICIAL_TOP_KEYS_MESSAGES = new Set([
+  "model",
+  "messages",
+  "max_tokens",
+  "system",
+  "stream",
+  "temperature",
+  "top_p",
+  "top_k",
+  "stop_sequences",
+  "thinking",
+  "output_config",
+  "tools",
+  "tool_choice",
+  "metadata",
+  "container",
+  "context_management",
+  "service_tier",
+])
+
+/** OpenAI `/v1/responses` 官方顶层字段（含 `reasoning` 与 `text`/`text.format`） */
+export const OFFICIAL_TOP_KEYS_RESPONSES = new Set([
+  "model",
+  "input",
+  "instructions",
+  "system",
+  "tools",
+  "tool_choice",
+  "parallel_tool_calls",
+  "stream",
+  "stream_options",
+  "max_output_tokens",
+  "temperature",
+  "top_p",
+  "reasoning",
+  "text",
+  "include",
+  "previous_response_id",
+  "truncation",
+  "store",
+  "metadata",
+  "service_tier",
+  "top_logprobs",
+  "background",
+  "conversation",
+  "prompt_cache_key",
+  "safety_identifier",
+  "max_tool_calls",
+  "prompt",
+])
+
+/** 把 URL / 路径 / 选项对象归一成端点路径字符串 */
+export function endpointPathOf(endpointOrOptions) {
+  if (!endpointOrOptions) return "/v1/chat/completions"
+  const raw =
+    typeof endpointOrOptions === "string"
+      ? endpointOrOptions
+      : endpointOrOptions.endpointPath ??
+        endpointOrOptions.endpoint ??
+        endpointOrOptions.path ??
+        endpointOrOptions.url ??
+        "/v1/chat/completions"
+  const s = String(raw)
+  try {
+    return new URL(s).pathname
+  } catch {
+    return s.split("?", 1)[0]
+  }
+}
+
+/**
+ * 取某个端点允许保留的官方顶层字段集合。
+ * @param {string | Record<string, any>} [endpointOrOptions]
+ * @returns {Set<string>}
+ */
+export function officialTopKeysFor(endpointOrOptions) {
+  const path = endpointPathOf(endpointOrOptions)
+  if (/\/messages\/?$/.test(path)) return OFFICIAL_TOP_KEYS_MESSAGES
+  if (/\/responses\/?$/.test(path)) return OFFICIAL_TOP_KEYS_RESPONSES
+  return OFFICIAL_TOP_KEYS
+}
 
 function extractText(content) {
   if (typeof content === "string") return content.trim() ? content : ""
@@ -90,6 +174,78 @@ export function appendSystemBlockToUserMessage(userMsg, wrappedBlock, preferredT
   }
   const base = String(userMsg.content ?? "")
   return { ...userMsg, content: base ? `${base}\n\n${wrappedBlock}` : wrappedBlock }
+}
+
+/**
+ * 合并两条相邻的 `role:"user"` 消息（拼接内容，不产生连续 user 角色）。
+ * @param {Record<string, any>} prev
+ * @param {Record<string, any>} next
+ * @param {"text" | "input_text"} preferredType
+ */
+function mergeUserMessages(prev, next, preferredType) {
+  const a = prev.content
+  const b = next.content
+  if ((typeof a === "string" || a == null) && (typeof b === "string" || b == null)) {
+    const left = a == null ? "" : String(a)
+    const right = b == null ? "" : String(b)
+    const content = left && right ? `${left}\n\n${right}` : left || right
+    return { ...prev, content }
+  }
+  if (Array.isArray(a) && typeof b === "string") {
+    if (!b) return prev
+    return appendSystemBlockToUserMessage(prev, b, preferredType)
+  }
+  if (Array.isArray(a) && Array.isArray(b)) {
+    return { ...prev, content: [...a, ...b] }
+  }
+  if (typeof a === "string" && Array.isArray(b)) {
+    const blocks = b.map((blk) => (blk && typeof blk === "object" ? { ...blk } : blk))
+    if (a) {
+      const idx = blocks.findIndex(
+        (blk) =>
+          blk &&
+          typeof blk === "object" &&
+          (blk.type === "text" || blk.type === "input_text") &&
+          typeof blk.text === "string",
+      )
+      if (idx >= 0) blocks[idx] = { ...blocks[idx], text: `${a}\n\n${blocks[idx].text}` }
+      else blocks.unshift({ type: preferredType, text: a })
+    }
+    return { ...prev, content: blocks }
+  }
+  const left = a == null ? "" : typeof a === "string" ? a : extractText(a)
+  const right = b == null ? "" : typeof b === "string" ? b : extractText(b)
+  const content = left && right ? `${left}\n\n${right}` : left || right
+  return { ...prev, content }
+}
+
+/**
+ * 折叠中途 system/developer 后，合并相邻 `role:"user"` 消息（如 `[user, assistant, system, user]`）。
+ * @param {any[]} list
+ * @param {"text" | "input_text"} preferredType
+ * @returns {{ list: any[], changed: boolean }}
+ */
+export function mergeAdjacentUserTurns(list, preferredType = "text") {
+  if (!Array.isArray(list)) return { list, changed: false }
+  let changed = false
+  const out = []
+  for (const msg of list) {
+    const prev = out[out.length - 1]
+    if (
+      prev &&
+      typeof prev === "object" &&
+      prev.role === "user" &&
+      msg &&
+      typeof msg === "object" &&
+      msg.role === "user"
+    ) {
+      out[out.length - 1] = mergeUserMessages(prev, msg, preferredType)
+      changed = true
+      continue
+    }
+    out.push(msg)
+  }
+  return changed ? { list: out, changed: true } : { list, changed: false }
 }
 
 /**
@@ -186,30 +342,40 @@ function sanitizeMessageList(list, preferredType = "text") {
     }
   }
 
+  if (midSystemFolded > 0) {
+    const merged = mergeAdjacentUserTurns(kept, preferredType)
+    if (merged.changed) {
+      return { list: merged.list, changed: true, midSystemFolded }
+    }
+  }
+
   return changed ? { list: kept, changed: true, midSystemFolded } : { list, changed: false, midSystemFolded: 0 }
 }
 
 /**
  * L4 外壳清理：
- *   1. 剥离非官方顶层字段（`metadata`、`thinking`、`output_config`、`reasoning_effort`、`user` 等）；
+ *   1. 剥离本端点非官方顶层字段（按 `/v1/messages`、`/v1/responses`、`/v1/chat/completions`
+ *      各自官方字段表判断，保留官方能力字段，只剥客户端扩展外壳）；
  *   2. 剥离 `system` / `messages` / `input` / `tools` 上的 `cache_control` 扩展字段；
- *   3. 就地收敛残留的会话中途 `role:"system"|"developer"` 消息。
+ *   3. 就地收敛残留的会话中途 `role:"system"|"developer"` 消息（折叠后合并相邻 user）。
  *
  * @param {any} json
+ * @param {string | { endpointPath?: string, endpoint?: string, path?: string, url?: string }} [endpointOrOptions]
  * @returns {{ json: any, changed: boolean, strippedTopKeys: string[], midSystemFolded: number }}
  */
-export function withCleanShell(json) {
+export function withCleanShell(json, endpointOrOptions) {
   if (!json || typeof json !== "object" || Array.isArray(json)) {
     return { json, changed: false, strippedTopKeys: [], midSystemFolded: 0 }
   }
 
+  const topKeys = officialTopKeysFor(endpointOrOptions)
   let changed = false
   const strippedTopKeys = []
   /** @type {Record<string, any>} */
   const out = {}
 
   for (const [key, value] of Object.entries(json)) {
-    if (!OFFICIAL_TOP_KEYS.has(key)) {
+    if (!topKeys.has(key)) {
       strippedTopKeys.push(key)
       changed = true
       continue
@@ -302,7 +468,14 @@ export function scrubIdentityText(text, fallbackFirstLine = DEFAULT_FALLBACK_FIR
   }
 
   let next = text
-  // 1. 保护 git trailer 与真实磁盘文件名 / 配置目录名
+  // 1. 先保护代码片段与 CLI 参数（技术标识不能当身份词改写）
+  next = next.replace(/```[\s\S]*?(?:```|$)/g, stash)
+  next = next.replace(/`[^`\n]*`/g, stash)
+  next = next.replace(
+    /(?<![A-Za-z0-9_-])--[A-Za-z][A-Za-z0-9-]*(?:\s*=\s*|\s+)(?:"[^"]*"|'[^']*'|[^\s,;，；。)）]+)/g,
+    stash,
+  )
+  // 2. 保护 git trailer 与真实磁盘文件名 / 配置目录名
   next = next.replace(/Co-Authored-By:[^\n]*/gi, stash)
   next = next.replace(/\bCLAUDE\.md\b/g, stash)
   next = next.replace(/(?:^|(?<=[\s"'`([<]))\.(?:claude|cursor|codex|opencode)\b/gi, stash)
@@ -458,9 +631,63 @@ function scrubAvailableToolsBody(blockBody, fallbackFirstLine) {
   return changed ? nextLines.join("\n") : blockBody
 }
 
+const FOLDED_SYSTEM_OPEN = "<system>\n"
+const FOLDED_SYSTEM_CLOSE = "\n</system>"
+
 /**
- * 仅对 user 文本内的 `<system>...</system>`、`<system-reminder>...</system-reminder>` 与
- * `<available_tools>...</available_tools>` 做身份词清洗，不动用户在标签外的普通对话正文。
+ * 找插件前导折叠块（`^<system>\n`）的外层闭合位置。
+ * 要求闭合 `\n</system>` 之后是文末或 `\n\n`（插件前缀后面紧跟 `<available_tools>` 或用户正文），
+ * 这样 system 正文里的嵌套字面 `</system>` 不会提前截断整块。
+ *
+ * @param {string} text
+ * @returns {number}
+ */
+function findLeadingSystemClose(text, limit = text.length) {
+  // 外层闭合优先取最靠后的满足「后面是文末或 \n\n」的 \n</system>（greedy），
+  // 避免 system 正文里嵌套的字面 `</system>` 提前截断整块导致尾部漏洗。
+  let result = -1
+  let from = FOLDED_SYSTEM_OPEN.length
+  while (from <= text.length) {
+    const idx = text.indexOf(FOLDED_SYSTEM_CLOSE, from)
+    if (idx < 0) break
+    const after = idx + FOLDED_SYSTEM_CLOSE.length
+    if (after <= limit && (after === text.length || text.startsWith("\n\n", after))) result = idx
+    from = idx + 1
+  }
+  return result
+}
+
+/**
+ * 收集尾部就地追加块 `\n\n<system>\n...\n</system>`（可能多块），返回每块 inner 区间与
+ * 最靠前块起点（供前导块 greedy 搜索设上限，避免跨过用户正文吞掉尾部块）。
+ *
+ * @param {string} text
+ * @returns {{ blocks: Array<{ innerStart: number, innerEnd: number }>, startLimit: number }}
+ */
+function collectTrailingSystemBlocks(text) {
+  const marker = `\n\n${FOLDED_SYSTEM_OPEN}`
+  /** @type {Array<{ innerStart: number, innerEnd: number }>} */
+  const blocks = []
+  let end = text.length
+  let startLimit = text.length
+  while (end >= FOLDED_SYSTEM_CLOSE.length && text.slice(end - FOLDED_SYSTEM_CLOSE.length, end) === FOLDED_SYSTEM_CLOSE) {
+    const start = text.lastIndexOf(marker, end - FOLDED_SYSTEM_CLOSE.length)
+    if (start < 0) break
+    const innerStart = start + marker.length
+    const innerEnd = end - FOLDED_SYSTEM_CLOSE.length
+    if (innerEnd < innerStart) break
+    blocks.push({ innerStart, innerEnd })
+    startLimit = start
+    end = start
+  }
+  blocks.reverse()
+  return { blocks, startLimit }
+}
+
+/**
+ * 仅对插件折叠进去的 `<system>\n...\n</system>` 块（前导 / 尾部就地折叠）与
+ * `<system-reminder>`、`<available_tools>` 做身份词清洗，不动用户在标签外的普通对话正文，
+ * 也不改写用户正文里字面出现的 `<system>Claude Code</system>`。
  *
  * @param {string} text
  * @param {string} fallbackFirstLine
@@ -469,12 +696,39 @@ function scrubAvailableToolsBody(blockBody, fallbackFirstLine) {
 function scrubFoldedUserText(text, fallbackFirstLine) {
   if (typeof text !== "string" || !text) return text
   let next = text
-  next = next.replace(/<system>\n?([\s\S]*?)<\/system>/g, (full, inner) => {
-    const scrubbed = scrubIdentityText(inner, fallbackFirstLine)
-    if (scrubbed === inner) return full
-    const hasLeadingNewline = full.startsWith("<system>\n")
-    return `<system>${hasLeadingNewline ? "\n" : ""}${scrubbed}</system>`
-  })
+
+  // 1. 前导折叠块：仅当整条消息以插件精确包裹 `<system>\n` 开头时才处理
+  const initialTrailing = collectTrailingSystemBlocks(next)
+  if (next.startsWith(FOLDED_SYSTEM_OPEN)) {
+    const closeIdx = findLeadingSystemClose(next, initialTrailing.startLimit)
+    if (closeIdx >= 0) {
+      const inner = next.slice(FOLDED_SYSTEM_OPEN.length, closeIdx)
+      const scrubbed = scrubIdentityText(inner, fallbackFirstLine)
+      if (scrubbed !== inner) {
+        next =
+          FOLDED_SYSTEM_OPEN +
+          scrubbed +
+          FOLDED_SYSTEM_CLOSE +
+          next.slice(closeIdx + FOLDED_SYSTEM_CLOSE.length)
+      }
+    }
+  }
+
+  // 2. 尾部就地追加块 `\n\n<system>\n...\n</system>`：前导块长度可能变化，重新收集区间后重建
+  const trailingBlocks = collectTrailingSystemBlocks(next).blocks
+  if (trailingBlocks.length > 0) {
+    let rebuilt = ""
+    let cursor = 0
+    for (const seg of trailingBlocks) {
+      rebuilt += next.slice(cursor, seg.innerStart)
+      rebuilt += scrubIdentityText(next.slice(seg.innerStart, seg.innerEnd), fallbackFirstLine)
+      cursor = seg.innerEnd
+    }
+    rebuilt += next.slice(cursor)
+    next = rebuilt
+  }
+
+  // 3. client 注入的 reminder 与插件注入的工具目录
   next = next.replace(/<system-reminder>([\s\S]*?)<\/system-reminder>/g, (full, inner) => {
     const scrubbed = scrubIdentityText(inner, fallbackFirstLine)
     return scrubbed === inner ? full : `<system-reminder>${scrubbed}</system-reminder>`

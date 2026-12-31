@@ -3,6 +3,16 @@
 > 每个版本一节，**一条一行**，说用户能感知的变化。
 > 格式与规矩见 [UPDATING.md](./UPDATING.md)。
 
+## 0.3.8 — 2027-01-01
+
+**修（0.3.7 403 兜底与观测的 4 个阻断缺陷及 3 个 P2 边界）**
+
+- 403 证据落盘加固：临时文件改为 `pid + 随机 hex` 后缀并以 `O_EXCL/O_NOFOLLOW` 创建、文件权限严格 `0600`、新建专用目录 `0700`；拒绝目标/父路径符号链接与 `..` 穿越路径；未闭合 `<system>` / `<system-reminder>` / `<available_tools>` 标签从标签截断到串尾脱敏，补充 `token` / `uin` / `sk-` 凭据脱敏
+- 身份词清洗保护 CLI 参数（`--agent` / `--provider` / `--model` 等）、行内反引号与围栏代码块不被误改；`<system>` 清洗只作用于插件折叠块并支持块内嵌套字面 `</system>` 全量清洗，不再误改普通用户正文里的字面 `<system>Claude Code</system>`
+- L4 官方顶层字段白名单按端点拆分：`/v1/messages` 保留 `thinking` / `output_config` / `stop_sequences` / `top_k`，`/v1/responses` 保留 `reasoning` / `text`（含 `text.format`）；L2–L5 的 30 分钟粘性前置窗口按 `(endpointPath, model)` 分桶，不再污染其他模型或端点
+- 403 重试预算只计内容过滤 403 尝试：账号 1 的 401/404/503 等不再消耗后续账号预算、不再被伪造成 `403 content_filtered`；所有适用级别耗尽后后续账号 0 出网短路且不重写证据历史；兜底重试命中风控（4100404）、登录过期（401）、模型不可用（4130001/404）或其它上游错误时立即中止并透出真实错误；每次尝试续期 caller 预算桶 TTL
+- 修复折叠会话中途 `system`/`developer` 后产生连续 `role:"user"` 消息；修复数组形态 `system` content 已改写首行时 L1 仍白打一次；`first_line_fallback=false` 不再连带关闭 L4 `clean_shell_fallback` 与 L5 `scrub_identity_fallback`
+
 ## 0.3.7 — 2027-01-01
 
 **修（新型 403/4100406 外壳与折叠身份词兜底、重试预算及脱敏观测落盘）**
