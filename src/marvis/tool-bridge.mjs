@@ -1,0 +1,755 @@
+// L5c 官方模板 + 文本工具桥接（零信息丢失、零工具删减）：
+//
+// 2027-01-01 实测确认：
+//   1. 上游 /v1/chat/completions 要求 messages[0]（role: "system"）以 OFFICIAL_SYSTEM_PREFIX
+//      逐字开头（改 1 字、缺失 system、或仅用短锚点均返回 403 / 4100406）；
+//   2. 上游拒绝任何非空 tools 数组（即使只有 1 个 read_text / delete / invoke_mcp_tool，
+//      或去掉 type 字段，均返回 403 / 4100406；空数组 tools: [] 与无 tools 字段返回 200）。
+//
+// 因此 L5c 在不丢弃任何系统指令、不删减任何工具定义的前提下：
+//   · messages[0] 放逐字 OFFICIAL_SYSTEM_PREFIX（保留调用方原 system 在 [System Instructions]
+//     或当 preserveSystemRole=true 时紧随官方前缀之后）；
+//   · 若存在 tools：把全部工具定义（含完整 schema）序列化为 [Tool Definitions] 文本块，
+//     附上简洁的 <tool_call>{...}</tool_call> 输出协议，将多轮历史里的 assistant.tool_calls
+//     与 role:"tool"|"function" 摊平成纯文本并合并相邻 user，最后移除 tools / tool_choice /
+//     parallel_tool_calls / functions / function_call；
+//   · 响应侧（SSE 流式与非流式 JSON）把合法且位于 declaredToolNames 白名单内的
+//     <tool_call>{...}</tool_call> 还原为标准 OpenAI tool_calls 与 finish_reason:"tool_calls"。
+
+import { randomUUID } from "node:crypto"
+import { OFFICIAL_SYSTEM_PREFIX } from "./official-system.mjs"
+import { endpointPathOf, mergeAdjacentUserTurns } from "./request-sanitize.mjs"
+
+const OPEN_TAG = "<tool_call>"
+const CLOSE_TAG = "</tool_call>"
+const OPEN_TAG_LOWER = OPEN_TAG
+const CLOSE_TAG_LOWER = CLOSE_TAG
+const MAX_PENDING_TAG_CHARS = 512 * 1024
+
+function textOf(content) {
+  if (typeof content === "string") return content
+  if (Array.isArray(content)) {
+    return content
+      .map((b) => (typeof b === "string" ? b : b && typeof b.text === "string" ? b.text : ""))
+      .filter((s) => s.length > 0)
+      .join("\n")
+  }
+  if (content && typeof content === "object" && typeof content.text === "string") return content.text
+  return ""
+}
+
+function isPureTextBlockArray(content) {
+  if (!Array.isArray(content) || content.length === 0) return false
+  return content.every((b) => {
+    if (!b || typeof b !== "object") return false
+    if (b.type !== "text" || typeof b.text !== "string") return false
+    return Object.keys(b).every((k) => k === "type" || k === "text")
+  })
+}
+
+function flattenPureTextContent(content) {
+  if (!isPureTextBlockArray(content)) return content
+  return content
+    .map((b) => b.text)
+    .filter((s) => s.length > 0)
+    .join("\n\n")
+}
+
+function appendTextToContent(content, addition) {
+  if (!addition) return content
+  if (typeof content === "string") {
+    return content ? `${content}\n\n${addition}` : addition
+  }
+  if (Array.isArray(content)) {
+    return [...content, { type: "text", text: addition }]
+  }
+  const base = textOf(content)
+  return base ? `${base}\n\n${addition}` : addition
+}
+
+function prependTextToContent(content, prefix) {
+  if (!prefix) return content
+  if (typeof content === "string") {
+    return content ? `${prefix}\n\n${content}` : prefix
+  }
+  if (Array.isArray(content)) {
+    return [{ type: "text", text: prefix }, ...content]
+  }
+  const base = textOf(content)
+  return base ? `${prefix}\n\n${base}` : prefix
+}
+
+function toolDefinitionOf(tool) {
+  if (!tool || typeof tool !== "object") return null
+  const fn = tool.function && typeof tool.function === "object" ? tool.function : tool
+  const name = typeof fn.name === "string" ? fn.name.trim() : ""
+  if (!name) return null
+  return {
+    name,
+    description: typeof fn.description === "string" ? fn.description.trim() : "",
+    parameters: fn.parameters ?? fn.input_schema ?? { type: "object", properties: {} },
+  }
+}
+
+function toolChoiceNoteOf(toolChoice, allowedToolNames) {
+  if (toolChoice == null) return ""
+  if (toolChoice === "none") return "Do not call any tool in this turn."
+  if (toolChoice === "required") return "You must call at least one tool in this turn."
+  if (toolChoice === "auto") return ""
+  if (typeof toolChoice === "object") {
+    const forced =
+      toolChoice?.function?.name ?? (toolChoice?.type === "tool" ? toolChoice?.name : toolChoice?.name)
+    if (typeof forced === "string" && forced.trim() && allowedToolNames.has(forced.trim())) {
+      return `Required tool call: call \`${forced.trim()}\` in this turn.`
+    }
+    if (toolChoice?.type === "any") return "You must call at least one tool in this turn."
+  }
+  return ""
+}
+
+function parseJsonObjectSafe(raw) {
+  if (raw && typeof raw === "object" && !Array.isArray(raw)) return raw
+  if (typeof raw !== "string") return {}
+  try {
+    const parsed = JSON.parse(raw)
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {}
+  } catch {
+    return {}
+  }
+}
+
+function parseToolCallInner(inner, allowedToolNames) {
+  if (typeof inner !== "string") return null
+  const trimmed = inner.trim()
+  if (!trimmed.startsWith("{") || !trimmed.endsWith("}")) return null
+  let parsed
+  try {
+    parsed = JSON.parse(trimmed)
+  } catch {
+    return null
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null
+  const name = typeof parsed.name === "string" ? parsed.name.trim() : ""
+  if (!name) return null
+  if (allowedToolNames && allowedToolNames.size > 0 && !allowedToolNames.has(name)) {
+    return null
+  }
+  const rawArgs = parsed.arguments ?? parsed.input ?? {}
+  let argsObj
+  if (typeof rawArgs === "string") {
+    try {
+      const p = JSON.parse(rawArgs)
+      if (!p || typeof p !== "object" || Array.isArray(p)) return null
+      argsObj = p
+    } catch {
+      return null
+    }
+  } else if (rawArgs && typeof rawArgs === "object" && !Array.isArray(rawArgs)) {
+    argsObj = rawArgs
+  } else {
+    return null
+  }
+  return {
+    name,
+    arguments: JSON.stringify(argsObj),
+  }
+}
+
+function flattenToolHistoryMessages(messages) {
+  const callNames = new Map()
+  let changed = false
+  const out = []
+
+  for (const raw of messages) {
+    if (!raw || typeof raw !== "object") continue
+    if (raw.role === "assistant" && (Array.isArray(raw.tool_calls) || raw.function_call)) {
+      const blocks = []
+      if (Array.isArray(raw.tool_calls)) {
+        for (const tc of raw.tool_calls) {
+          const fn = tc?.function && typeof tc.function === "object" ? tc.function : tc
+          const name = typeof fn?.name === "string" ? fn.name.trim() : ""
+          if (!name) continue
+          const args = parseJsonObjectSafe(fn.arguments)
+          if (typeof tc?.id === "string" && tc.id) callNames.set(tc.id, name)
+          blocks.push(`${OPEN_TAG}${JSON.stringify({ name, arguments: args })}${CLOSE_TAG}`)
+        }
+      }
+      if (raw.function_call && typeof raw.function_call === "object") {
+        const name = typeof raw.function_call.name === "string" ? raw.function_call.name.trim() : ""
+        if (name) {
+          const args = parseJsonObjectSafe(raw.function_call.arguments)
+          blocks.push(`${OPEN_TAG}${JSON.stringify({ name, arguments: args })}${CLOSE_TAG}`)
+        }
+      }
+      const next = { ...raw }
+      delete next.tool_calls
+      delete next.function_call
+      const text = textOf(next.content)
+      const combined = [text, blocks.join("\n")].filter((s) => s.length > 0).join("\n")
+      next.content = combined || ""
+      out.push(next)
+      changed = true
+      continue
+    }
+    if (raw.role === "tool" || raw.role === "function") {
+      const name = callNames.get(raw.tool_call_id) || (typeof raw.name === "string" ? raw.name.trim() : "")
+      const header = name ? `[Tool Result: ${name}]` : "[Tool Result]"
+      const text = textOf(raw.content)
+      out.push({ role: "user", content: text ? `${header}\n${text}` : header })
+      changed = true
+      continue
+    }
+    out.push(raw)
+  }
+
+  return { messages: out, changed }
+}
+
+function buildToolCatalogBlock(defs, toolChoice) {
+  const allowed = new Set(defs.map((d) => d.name))
+  const lines = defs.map((d) => JSON.stringify(d))
+  const choiceNote = toolChoiceNoteOf(toolChoice, allowed)
+  const parts = [
+    "[Tool Definitions]",
+    lines.join("\n"),
+    "[/Tool Definitions]",
+    "To call a tool, output one or more blocks in this exact format (valid JSON object, no markdown fences):",
+    `${OPEN_TAG}{"name":"<exact_tool_name>","arguments":{...}}${CLOSE_TAG}`,
+    "Use {} when a tool takes no arguments. Only call tools declared in [Tool Definitions].",
+  ]
+  if (choiceNote) parts.push(choiceNote)
+  return { text: parts.join("\n"), allowedToolNames: allowed }
+}
+
+/**
+ * 构建 L5c 官方前缀 + 文本工具桥接请求体（严禁删减 system 或 tools）。
+ *
+ * @param {any} json
+ * @param {{ endpointPath?: string, officialPrefix?: string, preserveSystemRole?: boolean }} [options]
+ * @returns {{ json: any, changed: boolean, bridgedTools: boolean, allowedToolNames: Set<string> }}
+ */
+export function withOfficialBridge(json, options = {}) {
+  if (!json || typeof json !== "object" || Array.isArray(json)) {
+    return { json, changed: false, bridgedTools: false, allowedToolNames: new Set() }
+  }
+  const prefix =
+    typeof options.officialPrefix === "string" && options.officialPrefix.trim()
+      ? options.officialPrefix
+      : OFFICIAL_SYSTEM_PREFIX
+  const preserveSystemRole = options.preserveSystemRole === true
+  const isMessagesEndpoint = /\/messages\/?$/.test(endpointPathOf(options))
+  const isResponsesEndpoint = /\/responses\/?$/.test(endpointPathOf(options))
+
+  const out = { ...json }
+  let changed = false
+  let bridgedTools = false
+  /** @type {Set<string>} */
+  let allowedToolNames = new Set()
+
+  // 1. 提取全部声明的工具（兼容 OpenAI / Responses / Anthropic 形状），不丢弃任何有效工具
+  const defs = []
+  if (Array.isArray(out.tools) && out.tools.length > 0) {
+    for (const tool of out.tools) {
+      const def = toolDefinitionOf(tool)
+      if (def) defs.push(def)
+    }
+  }
+  if (Array.isArray(out.functions) && out.functions.length > 0) {
+    for (const fn of out.functions) {
+      const def = toolDefinitionOf(fn)
+      if (def && !defs.some((d) => d.name === def.name)) defs.push(def)
+    }
+  }
+
+  const originalToolChoice = out.tool_choice ?? out.function_call
+  const hasAnyToolField =
+    "tools" in out || "tool_choice" in out || "parallel_tool_calls" in out || "functions" in out || "function_call" in out
+  if (hasAnyToolField) {
+    delete out.tools
+    delete out.tool_choice
+    delete out.parallel_tool_calls
+    delete out.functions
+    delete out.function_call
+    changed = true
+  }
+
+  const catalogBlock = defs.length > 0 ? buildToolCatalogBlock(defs, originalToolChoice) : null
+  if (catalogBlock) {
+    bridgedTools = true
+    allowedToolNames = catalogBlock.allowedToolNames
+  }
+
+  // 2. 处理 /v1/messages 与 /v1/responses 顶层 system / instructions
+  const collectedSystem = []
+  if (typeof out.system !== "undefined") {
+    const sysText = textOf(out.system).trim()
+    if (sysText) {
+      const withoutPrefix = sysText.startsWith(prefix) ? sysText.slice(prefix.length).trim() : sysText
+      if (withoutPrefix) collectedSystem.push(withoutPrefix)
+    }
+    if (!isMessagesEndpoint) {
+      delete out.system
+      changed = true
+    }
+  }
+  if (typeof out.instructions === "string") {
+    const instText = out.instructions.trim()
+    if (instText) {
+      const withoutPrefix = instText.startsWith(prefix) ? instText.slice(prefix.length).trim() : instText
+      if (withoutPrefix) collectedSystem.push(withoutPrefix)
+    }
+    if (!isResponsesEndpoint) {
+      delete out.instructions
+      changed = true
+    }
+  }
+
+  if (Array.isArray(out.messages)) {
+    const nextMsgs = []
+    for (const raw of out.messages) {
+      if (!raw || typeof raw !== "object") continue
+      let msg = raw
+      const flat = flattenPureTextContent(msg.content)
+      if (flat !== msg.content) {
+        msg = { ...msg, content: flat }
+        changed = true
+      }
+      if (msg.role === "system" || msg.role === "developer") {
+        const t = textOf(msg.content).trim()
+        if (t) {
+          const withoutPrefix = t.startsWith(prefix) ? t.slice(prefix.length).trim() : t
+          if (withoutPrefix) collectedSystem.push(withoutPrefix)
+        }
+        changed = true
+        continue
+      }
+      nextMsgs.push(msg)
+    }
+
+    // 仅在需要去 tools（含历史 tool_calls/role:tool）时摊平工具历史
+    const hasToolHistory = nextMsgs.some(
+      (m) =>
+        m.role === "tool" ||
+        m.role === "function" ||
+        (m.role === "assistant" && (Array.isArray(m.tool_calls) || m.function_call)),
+    )
+    let processedMsgs = nextMsgs
+    if (bridgedTools || hasToolHistory) {
+      const flatRes = flattenToolHistoryMessages(nextMsgs)
+      processedMsgs = flatRes.messages
+      if (flatRes.changed) changed = true
+      if (flatRes.changed) bridgedTools = bridgedTools || hasToolHistory
+    }
+
+    const merged = mergeAdjacentUserTurns(processedMsgs, "text")
+    processedMsgs = merged.list
+    if (merged.changed) changed = true
+
+    // 保留调用方原 system 文本与完整工具定义
+    const userPrefixParts = []
+    if (!preserveSystemRole && collectedSystem.length > 0) {
+      userPrefixParts.push(`[System Instructions]\n${collectedSystem.join("\n\n")}\n[/System Instructions]`)
+    }
+    if (catalogBlock) {
+      userPrefixParts.push(catalogBlock.text)
+    }
+    if (userPrefixParts.length > 0) {
+      const prefixText = userPrefixParts.join("\n\n")
+      const firstUserIdx = processedMsgs.findIndex((m) => m && m.role === "user")
+      if (firstUserIdx >= 0) {
+        processedMsgs = [...processedMsgs]
+        processedMsgs[firstUserIdx] = {
+          ...processedMsgs[firstUserIdx],
+          content: prependTextToContent(processedMsgs[firstUserIdx].content, prefixText),
+        }
+      } else {
+        processedMsgs = [{ role: "user", content: prefixText }, ...processedMsgs]
+      }
+      changed = true
+    }
+
+    if (isMessagesEndpoint) {
+      const targetSystem =
+        preserveSystemRole && collectedSystem.length > 0
+          ? `${prefix}\n\n${collectedSystem.join("\n\n")}`
+          : prefix
+      if (out.system !== targetSystem) {
+        out.system = targetSystem
+        changed = true
+      }
+    } else {
+      const targetSystem =
+        preserveSystemRole && collectedSystem.length > 0
+          ? `${prefix}\n\n${collectedSystem.join("\n\n")}`
+          : prefix
+      const origFirst = json.messages?.[0]
+      const alreadySame =
+        origFirst &&
+        origFirst.role === "system" &&
+        origFirst.content === targetSystem &&
+        json.messages.slice(1).every((m) => m?.role !== "system" && m?.role !== "developer")
+      if (!alreadySame) changed = true
+      processedMsgs = [{ role: "system", content: targetSystem }, ...processedMsgs]
+    }
+
+    out.messages = processedMsgs
+  } else if (isResponsesEndpoint) {
+    const targetInst =
+      collectedSystem.length > 0 ? `${prefix}\n\n${collectedSystem.join("\n\n")}` : prefix
+    if (out.instructions !== targetInst) {
+      out.instructions = targetInst
+      changed = true
+    }
+    if (catalogBlock) {
+      if (typeof out.input === "string") {
+        out.input = appendTextToContent(out.input, catalogBlock.text)
+        changed = true
+      } else if (Array.isArray(out.input)) {
+        out.input = [...out.input, { role: "user", content: catalogBlock.text }]
+        changed = true
+      }
+    }
+  } else if (isMessagesEndpoint) {
+    const targetSystem =
+      collectedSystem.length > 0 ? `${prefix}\n\n${collectedSystem.join("\n\n")}` : prefix
+    if (out.system !== targetSystem) {
+      out.system = targetSystem
+      changed = true
+    }
+  } else {
+    return { json, changed: false, bridgedTools: false, allowedToolNames: new Set() }
+  }
+
+  if (!changed) {
+    return { json, changed: false, bridgedTools: false, allowedToolNames: new Set() }
+  }
+  return { json: out, changed: true, bridgedTools, allowedToolNames }
+}
+
+/**
+ * 从非流式文本中解析并剥离所有合法的 `<tool_call>{...}</tool_call>` 块。
+ * 无效 JSON 或不在 allowedToolNames 白名单内的块保留原文本，绝不丢数据。
+ *
+ * @param {string} text
+ * @param {Set<string>} [allowedToolNames]
+ * @returns {{ content: string, toolCalls: Array<{ id: string, type: "function", function: { name: string, arguments: string } }> }}
+ */
+export function extractBridgedToolCalls(text, allowedToolNames) {
+  if (typeof text !== "string" || !text) return { content: text ?? "", toolCalls: [] }
+  const re = /<tool_call>([\s\S]*?)<\/tool_call>/gi
+  const toolCalls = []
+  const cleaned = text.replace(re, (full, inner) => {
+    const parsed = parseToolCallInner(inner, allowedToolNames)
+    if (!parsed) return full
+    toolCalls.push({
+      id: `call_${randomUUID().replace(/-/g, "").slice(0, 24)}`,
+      type: "function",
+      function: parsed,
+    })
+    return ""
+  })
+  return { content: toolCalls.length > 0 ? cleaned.trim() : text, toolCalls }
+}
+
+function rewriteJsonResponse(rawText, allowedToolNames) {
+  let json
+  try {
+    json = JSON.parse(rawText)
+  } catch {
+    return rawText
+  }
+  if (!json || typeof json !== "object" || !Array.isArray(json.choices)) return rawText
+  let touched = false
+  const nextChoices = json.choices.map((choice) => {
+    if (!choice || typeof choice !== "object") return choice
+    const msg = choice.message
+    if (!msg || typeof msg.content !== "string" || !msg.content.includes("<")) return choice
+    const { content, toolCalls } = extractBridgedToolCalls(msg.content, allowedToolNames)
+    if (toolCalls.length === 0) return choice
+    touched = true
+    return {
+      ...choice,
+      finish_reason: "tool_calls",
+      message: {
+        ...msg,
+        content: content.length > 0 ? content : null,
+        tool_calls: [...(Array.isArray(msg.tool_calls) ? msg.tool_calls : []), ...toolCalls],
+      },
+    }
+  })
+  return touched ? JSON.stringify({ ...json, choices: nextChoices }) : rawText
+}
+
+function trailingTagPrefixLength(str, tagLower) {
+  const maxCheck = Math.min(str.length, tagLower.length - 1)
+  const lower = str.slice(-maxCheck).toLowerCase()
+  for (let len = maxCheck; len >= 1; len -= 1) {
+    if (tagLower.startsWith(lower.slice(lower.length - len))) {
+      return len
+    }
+  }
+  return 0
+}
+
+/**
+ * 构建流式 SSE `<tool_call>` 解析转换流：
+ *   · 普通文本零延迟透传（仅当末尾匹配 `<tool_call>` 前缀时暂存最多 10 字符）；
+ *   · 遇到完整 `<tool_call>{...}</tool_call>` 且工具名合法时，改发标准 OpenAI `delta.tool_calls`
+ *     分片并在结束时把 `finish_reason: "stop"` 改为 `"tool_calls"`；
+ *   · 非流式 JSON 或未闭合/非法块原样安全透出。
+ *
+ * @param {Set<string>} [allowedToolNames]
+ */
+export function createBridgeUnwrapStream(allowedToolNames) {
+  const decoder = new TextDecoder()
+  const encoder = new TextEncoder()
+
+  /** @type {"unknown" | "json" | "sse"} */
+  let mode = "unknown"
+  let rawBuffer = ""
+  let suppressedBlankAfterData = false
+  /** @type {Record<string, any>} */
+  let lastEnvelope = { object: "chat.completion.chunk" }
+  /** @type {Map<number, { buf: string, inTag: boolean, toolIndex: number, emittedToolCall: boolean, emittedRole: boolean }>} */
+  const choiceStates = new Map()
+
+  const stateOf = (idx) => {
+    let st = choiceStates.get(idx)
+    if (!st) {
+      st = { buf: "", inTag: false, toolIndex: 0, emittedToolCall: false, emittedRole: false }
+      choiceStates.set(idx, st)
+    }
+    return st
+  }
+
+  const emitRaw = (controller, str) => {
+    if (str) controller.enqueue(encoder.encode(str))
+  }
+
+  const emitTextDelta = (controller, cIdx, text, env) => {
+    if (!text) return
+    const st = stateOf(cIdx)
+    const delta = st.emittedRole ? { content: text } : { role: "assistant", content: text }
+    st.emittedRole = true
+    const chunk = {
+      ...env,
+      choices: [{ index: cIdx, delta, finish_reason: null }],
+    }
+    emitRaw(controller, `data: ${JSON.stringify(chunk)}\n\n`)
+  }
+
+  const emitToolCallDelta = (controller, cIdx, parsed, env) => {
+    const st = stateOf(cIdx)
+    const tIdx = st.toolIndex
+    st.toolIndex += 1
+    st.emittedToolCall = true
+    const id = `call_${randomUUID().replace(/-/g, "").slice(0, 24)}`
+    const startDelta = {
+      ...(st.emittedRole ? {} : { role: "assistant" }),
+      tool_calls: [{ index: tIdx, id, type: "function", function: { name: parsed.name, arguments: "" } }],
+    }
+    st.emittedRole = true
+    emitRaw(controller, `data: ${JSON.stringify({ ...env, choices: [{ index: cIdx, delta: startDelta, finish_reason: null }] })}\n\n`)
+    if (parsed.arguments.length > 0) {
+      const argDelta = {
+        tool_calls: [{ index: tIdx, type: "function", function: { arguments: parsed.arguments } }],
+      }
+      emitRaw(controller, `data: ${JSON.stringify({ ...env, choices: [{ index: cIdx, delta: argDelta, finish_reason: null }] })}\n\n`)
+    }
+  }
+
+  const drainChoiceBuffer = (controller, cIdx, env, flushAll = false) => {
+    const st = stateOf(cIdx)
+    while (st.buf.length > 0) {
+      if (!st.inTag) {
+        const lower = st.buf.toLowerCase()
+        const openIdx = lower.indexOf(OPEN_TAG_LOWER)
+        if (openIdx >= 0) {
+          if (openIdx > 0) emitTextDelta(controller, cIdx, st.buf.slice(0, openIdx), env)
+          st.buf = st.buf.slice(openIdx + OPEN_TAG.length)
+          st.inTag = true
+          continue
+        }
+        if (flushAll) {
+          emitTextDelta(controller, cIdx, st.buf, env)
+          st.buf = ""
+          return
+        }
+        const hold = trailingTagPrefixLength(st.buf, OPEN_TAG_LOWER)
+        const emitLen = st.buf.length - hold
+        if (emitLen > 0) {
+          emitTextDelta(controller, cIdx, st.buf.slice(0, emitLen), env)
+          st.buf = st.buf.slice(emitLen)
+        }
+        return
+      }
+      const lower = st.buf.toLowerCase()
+      const closeIdx = lower.indexOf(CLOSE_TAG_LOWER)
+      if (closeIdx >= 0) {
+        const inner = st.buf.slice(0, closeIdx)
+        st.buf = st.buf.slice(closeIdx + CLOSE_TAG.length)
+        st.inTag = false
+        const parsed = parseToolCallInner(inner, allowedToolNames)
+        if (parsed) {
+          emitToolCallDelta(controller, cIdx, parsed, env)
+        } else {
+          emitTextDelta(controller, cIdx, `${OPEN_TAG}${inner}${CLOSE_TAG}`, env)
+        }
+        continue
+      }
+      if (flushAll || st.buf.length > MAX_PENDING_TAG_CHARS) {
+        emitTextDelta(controller, cIdx, `${OPEN_TAG}${st.buf}`, env)
+        st.buf = ""
+        st.inTag = false
+      }
+      return
+    }
+  }
+
+  const flushAllChoices = (controller) => {
+    for (const cIdx of choiceStates.keys()) {
+      drainChoiceBuffer(controller, cIdx, lastEnvelope, true)
+    }
+  }
+
+  const processSseLine = (controller, rawLine) => {
+    const line = rawLine.endsWith("\r") ? rawLine.slice(0, -1) : rawLine
+    if (line === "") {
+      if (suppressedBlankAfterData) {
+        suppressedBlankAfterData = false
+        return
+      }
+      emitRaw(controller, "\n")
+      return
+    }
+    if (!line.startsWith("data:")) {
+      emitRaw(controller, `${line}\n`)
+      return
+    }
+    suppressedBlankAfterData = false
+    const payload = line.slice(5).trim()
+    if (payload === "[DONE]") {
+      flushAllChoices(controller)
+      emitRaw(controller, "data: [DONE]\n\n")
+      suppressedBlankAfterData = true
+      return
+    }
+    let obj
+    try {
+      obj = JSON.parse(payload)
+    } catch {
+      emitRaw(controller, `${line}\n`)
+      return
+    }
+    if (!obj || typeof obj !== "object" || !Array.isArray(obj.choices)) {
+      emitRaw(controller, `${line}\n`)
+      return
+    }
+    const { choices, ...envelope } = obj
+    if (Object.keys(envelope).length > 0) lastEnvelope = envelope
+    if (choices.length === 0) {
+      emitRaw(controller, `data: ${JSON.stringify(obj)}\n\n`)
+      suppressedBlankAfterData = true
+      return
+    }
+
+    for (const choice of choices) {
+      const cIdx = Number.isInteger(choice?.index) ? choice.index : 0
+      const st = stateOf(cIdx)
+      const delta = choice?.delta
+      const hasContent = delta && typeof delta.content === "string" && delta.content.length > 0
+      const finishReason = choice?.finish_reason ?? null
+
+      if (hasContent) {
+        st.buf += delta.content
+        drainChoiceBuffer(controller, cIdx, envelope, false)
+        if (finishReason === null) suppressedBlankAfterData = true
+      }
+      if (finishReason !== null) {
+        drainChoiceBuffer(controller, cIdx, envelope, true)
+        const nextFinish = finishReason === "stop" && st.emittedToolCall ? "tool_calls" : finishReason
+        const finishChunk = {
+          ...envelope,
+          choices: [{ index: cIdx, delta: {}, finish_reason: nextFinish }],
+        }
+        emitRaw(controller, `data: ${JSON.stringify(finishChunk)}\n\n`)
+        suppressedBlankAfterData = true
+        continue
+      }
+      if (!hasContent && delta) {
+        const restDelta = { ...delta }
+        if (restDelta.role === "assistant") {
+          if (st.emittedRole) delete restDelta.role
+          else st.emittedRole = true
+        }
+        if (Object.keys(restDelta).length > 0) {
+          emitRaw(
+            controller,
+            `data: ${JSON.stringify({ ...envelope, choices: [{ index: cIdx, delta: restDelta, finish_reason: null }] })}\n\n`,
+          )
+          suppressedBlankAfterData = true
+        }
+      }
+    }
+  }
+
+  const drainSseLines = (controller, flushRemainder = false) => {
+    while (true) {
+      const nl = rawBuffer.indexOf("\n")
+      if (nl < 0) break
+      const line = rawBuffer.slice(0, nl)
+      rawBuffer = rawBuffer.slice(nl + 1)
+      processSseLine(controller, line)
+    }
+    if (flushRemainder && rawBuffer.length > 0) {
+      const line = rawBuffer
+      rawBuffer = ""
+      processSseLine(controller, line)
+    }
+  }
+
+  return new TransformStream({
+    transform(chunk, controller) {
+      rawBuffer += decoder.decode(chunk, { stream: true })
+      if (mode === "unknown") {
+        const trimmed = rawBuffer.trimStart()
+        if (!trimmed) return
+        if (/^(?:data:|event:|id:|retry:|:)/i.test(trimmed)) mode = "sse"
+        else if (trimmed.startsWith("{") || trimmed.startsWith("[")) mode = "json"
+        else if (trimmed.length >= 16) mode = "sse"
+      }
+      if (mode === "sse") drainSseLines(controller, false)
+    },
+    flush(controller) {
+      rawBuffer += decoder.decode()
+      if (mode === "sse") {
+        drainSseLines(controller, true)
+        flushAllChoices(controller)
+        return
+      }
+      if (rawBuffer.length > 0) {
+        emitRaw(controller, rewriteJsonResponse(rawBuffer, allowedToolNames))
+        rawBuffer = ""
+      }
+    },
+  })
+}
+
+/**
+ * 透明还原 L5c 文本桥接响应中的 `<tool_call>` 调用（同时支持 SSE 流式与非流式 JSON）。
+ *
+ * @param {Response} response
+ * @param {Set<string>} [allowedToolNames]
+ * @returns {Response}
+ */
+export function unwrapBridgedResponse(response, allowedToolNames) {
+  if (!response || !response.body) return response
+  const headers = new Headers(response.headers)
+  headers.delete("content-length")
+  headers.delete("content-encoding")
+  return new Response(response.body.pipeThrough(createBridgeUnwrapStream(allowedToolNames)), {
+    status: response.status,
+    statusText: response.statusText,
+    headers,
+  })
+}

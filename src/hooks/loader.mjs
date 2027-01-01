@@ -14,6 +14,7 @@ import { BASE_V1, DEFAULT_MODEL, DISPLAY_BY_SLOT, PROVIDER, PLUGIN_VERSION, cano
 import { llmHeaders } from "../marvis/protocol.mjs"
 import { normalizeTools } from "../marvis/tool-schema.mjs"
 import { withToolsMultiplexed, unwrapMultiplexedResponse } from "../marvis/tool-mux.mjs"
+import { withOfficialBridge, unwrapBridgedResponse } from "../marvis/tool-bridge.mjs"
 import {
   appendSystemBlockToUserMessage,
   endpointPathOf,
@@ -128,8 +129,8 @@ const FALLBACK_FIRST_LINE = "You are Marvis, Tencent's AI assistant."
  *   污染所有模型与端点长达 30 分钟。
  */
 const FOLD_SYSTEM_TTL_MS = 30 * 60 * 1000
-/** 每 caller 请求（跨宿主多账号 failover）的内容过滤重试预算（覆盖 L0 + L1..L5b 全部 7 跳），防止 3 账号 × 多级兜底放大 uskey 消耗 */
-export const DEFAULT_RETRY_BUDGET = 7
+/** 每 caller 请求（跨宿主多账号 failover）的内容过滤重试预算（覆盖 L0 + L1..L5c 全部 8 跳），防止 3 账号 × 多级兜底放大 uskey 消耗 */
+export const DEFAULT_RETRY_BUDGET = 8
 const CALLER_BUDGET_TTL_MS = 15 * 1000
 const MAX_CALLER_BUCKETS = 256
 
@@ -143,6 +144,7 @@ const WINDOW_FIELDS = [
   "cleanShellUntil",
   "scrubIdentityUntil",
   "marvisEnvelopeUntil",
+  "officialBridgeUntil",
 ]
 const EMPTY_WINDOW = Object.freeze({
   foldSystemUntil: 0,
@@ -150,9 +152,10 @@ const EMPTY_WINDOW = Object.freeze({
   cleanShellUntil: 0,
   scrubIdentityUntil: 0,
   marvisEnvelopeUntil: 0,
+  officialBridgeUntil: 0,
 })
 
-/** @type {Map<string, { foldSystemUntil: number, muxToolsUntil: number, cleanShellUntil: number, scrubIdentityUntil: number, marvisEnvelopeUntil: number }>} */
+/** @type {Map<string, { foldSystemUntil: number, muxToolsUntil: number, cleanShellUntil: number, scrubIdentityUntil: number, marvisEnvelopeUntil: number, officialBridgeUntil: number }>} */
 const fallbackWindows = new Map()
 
 function windowKeyOf(endpointPath, model) {
@@ -572,10 +575,23 @@ function firstLineOption(input, options) {
     return typeof opts?.marvis_envelope_fallback === "boolean" ? opts.marvis_envelope_fallback : undefined
   })()
   const marvisEnvelope = explicitEnvelope !== undefined ? explicitEnvelope : cleanShell && scrubIdentity
+  const explicitOfficialBridge = (() => {
+    try {
+      const map = input?.magpie?.options?.(PROVIDER)
+      if (map && typeof map === "object" && typeof map.official_bridge_fallback === "boolean") {
+        return map.official_bridge_fallback
+      }
+    } catch {
+      /* 忽略旧宿主异常 */
+    }
+    return typeof opts?.official_bridge_fallback === "boolean" ? opts.official_bridge_fallback : undefined
+  })()
+  const officialBridge = explicitOfficialBridge !== undefined ? explicitOfficialBridge : cleanShell && scrubIdentity
+  const hasExplicitOfficialBridge = explicitOfficialBridge !== undefined
   const rawBudget = Number(opts?.retryBudget ?? opts?.maxUpstreamAttempts ?? opts?.retry_budget)
   const retryBudget =
     Number.isInteger(rawBudget) && rawBudget >= 1 ? Math.min(rawBudget, 16) : DEFAULT_RETRY_BUDGET
-  return { mode, text, cleanShell, scrubIdentity, marvisEnvelope, retryBudget }
+  return { mode, text, cleanShell, scrubIdentity, marvisEnvelope, officialBridge, hasExplicitOfficialBridge, retryBudget }
 }
 
 /**
@@ -955,6 +971,7 @@ export function loaderHook(input, options = {}) {
             if (!retry.ok) return null
             if (budget) clearCallerBudget(budget)
             const streamed = normalizeStreaming(retry)
+            if (bridgedUpfront) return unwrapBridgedResponse(streamed, upfrontBridgeToolNames)
             return muxedUpfront ? unwrapMultiplexedResponse(streamed, upfrontMuxToolName) : streamed
           } catch {
             if (budget) touchCallerBudget(budget)
@@ -1000,6 +1017,12 @@ export function loaderHook(input, options = {}) {
         let scrubIdentityUpfront = false
         /** 本次请求是否已在前置窗口期内应用过官方信封兜底（L5b） */
         let marvisEnvelopeUpfront = false
+        /** 本次请求是否已在前置窗口期内应用过官方模板 + 文本工具桥接（L5c） */
+        let officialBridgeUpfront = false
+        /** 前置窗口期是否将工具转为文本桥接（需从响应还原 tool_calls） */
+        let bridgedUpfront = false
+        /** @type {Set<string> | undefined} 前置桥接白名单工具名 */
+        let upfrontBridgeToolNames = undefined
         if (typeof body === "string") {
           // 只做标记，不改 body —— 命中与否只影响错误文案
           systemFirstLine = systemFirstLineOf(originalBody)
@@ -1059,7 +1082,22 @@ export function loaderHook(input, options = {}) {
                   changed = true
                 }
               }
-              if (firstLine.mode !== "off") {
+              if (firstLine.officialBridge && windows && now < windows.officialBridgeUntil) {
+                const bridgeRes = withOfficialBridge(json, {
+                  endpointPath,
+                  preserveSystemRole: firstLine.mode === "off",
+                })
+                if (bridgeRes.changed) {
+                  json = bridgeRes.json
+                  officialBridgeUpfront = true
+                  if (bridgeRes.bridgedTools) {
+                    bridgedUpfront = true
+                    upfrontBridgeToolNames = bridgeRes.allowedToolNames
+                  }
+                  changed = true
+                }
+              }
+              if (firstLine.mode !== "off" && !officialBridgeUpfront) {
                 if (windows && now < windows.foldSystemUntil) {
                   const folded = withSystemFoldedIntoUser(json)
                   if (folded !== json) {
@@ -1078,7 +1116,7 @@ export function loaderHook(input, options = {}) {
                   }
                 }
               }
-              if (firstLine.cleanShell && windows && now < windows.cleanShellUntil) {
+              if (firstLine.cleanShell && windows && now < windows.cleanShellUntil && !officialBridgeUpfront) {
                 const cleanRes = withCleanShell(json, endpointPath)
                 if (cleanRes.changed) {
                   json = cleanRes.json
@@ -1086,7 +1124,7 @@ export function loaderHook(input, options = {}) {
                   changed = true
                 }
               }
-              if (firstLine.marvisEnvelope && windows && now < windows.marvisEnvelopeUntil) {
+              if (firstLine.marvisEnvelope && windows && now < windows.marvisEnvelopeUntil && !officialBridgeUpfront) {
                 const envRes = withMarvisEnvelope(json, { fallbackFirstLine: firstLine.text, endpointPath })
                 if (envRes.changed) {
                   json = envRes.json
@@ -1098,7 +1136,7 @@ export function loaderHook(input, options = {}) {
                   changed = true
                 }
               }
-              if (firstLine.mode === "always" && !foldedUpfront && !scrubIdentityUpfront && !marvisEnvelopeUpfront) {
+              if (firstLine.mode === "always" && !foldedUpfront && !scrubIdentityUpfront && !marvisEnvelopeUpfront && !officialBridgeUpfront) {
                 // mode=always：用户明确要求「每个请求都换成我填的那句」
                 const forced = withFirstLineInBody(json, firstLine.text)
                 if (forced !== json) {
@@ -1123,6 +1161,7 @@ export function loaderHook(input, options = {}) {
         if (cleanShellUpfront) upfrontWindows.push("L4_clean_shell")
         if (scrubIdentityUpfront) upfrontWindows.push("L5_scrub_identity")
         if (marvisEnvelopeUpfront) upfrontWindows.push("L5b_marvis_envelope")
+        if (officialBridgeUpfront) upfrontWindows.push("L5c_official_bridge")
 
         const budget = acquireCallerBudget(url, originalBody, creds.openid, firstLine.retryBudget)
         try {
@@ -1177,6 +1216,7 @@ export function loaderHook(input, options = {}) {
           if (response.ok) {
             clearCallerBudget(budget)
             const streamed = normalizeStreaming(response)
+            if (bridgedUpfront) return unwrapBridgedResponse(streamed, upfrontBridgeToolNames)
             return muxedUpfront ? unwrapMultiplexedResponse(streamed, upfrontMuxToolName) : streamed
           }
 
@@ -1269,9 +1309,11 @@ export function loaderHook(input, options = {}) {
                 clearCallerBudget(budget)
                 const streamed = normalizeStreaming(retry)
                 return {
-                  response: candidate.muxed
-                    ? unwrapMultiplexedResponse(streamed, candidate.muxToolName)
-                    : streamed,
+                  response: candidate.bridgedTools
+                    ? unwrapBridgedResponse(streamed, candidate.allowedToolNames)
+                    : candidate.muxed
+                      ? unwrapMultiplexedResponse(streamed, candidate.muxToolName)
+                      : streamed,
                   meta: candidate,
                 }
               }
@@ -1338,7 +1380,8 @@ export function loaderHook(input, options = {}) {
                     toolsCollapsedUpfront ||
                     cleanShellUpfront ||
                     scrubIdentityUpfront ||
-                    marvisEnvelopeUpfront
+                    marvisEnvelopeUpfront ||
+                    officialBridgeUpfront
                   ) {
                     return { changed: false, skipReason: "upfront_active" }
                   }
@@ -1358,7 +1401,8 @@ export function loaderHook(input, options = {}) {
                     toolsCollapsedUpfront ||
                     cleanShellUpfront ||
                     scrubIdentityUpfront ||
-                    marvisEnvelopeUpfront
+                    marvisEnvelopeUpfront ||
+                    officialBridgeUpfront
                   ) {
                     return { changed: false, skipReason: "upfront_active" }
                   }
@@ -1372,7 +1416,7 @@ export function loaderHook(input, options = {}) {
                 // L3：折叠 system + 多工具（>=3）收入 <available_tools> 并压成单原生分发工具
                 const l3Res = await runFallbackLevel("L3_mux_tools", () => {
                   if (firstLine.mode === "off") return { changed: false, skipReason: "disabled" }
-                  if (toolsCollapsedUpfront || cleanShellUpfront || scrubIdentityUpfront || marvisEnvelopeUpfront) {
+                  if (toolsCollapsedUpfront || cleanShellUpfront || scrubIdentityUpfront || marvisEnvelopeUpfront || officialBridgeUpfront) {
                     return { changed: false, skipReason: "upfront_active" }
                   }
                   if (!normalizedBaseJson) return { changed: false, skipReason: "no_json" }
@@ -1391,7 +1435,7 @@ export function loaderHook(input, options = {}) {
                 // L4：外壳清理（按端点官方顶层字段表保留官方能力字段，只剥客户端扩展外壳）
                 const l4Res = await runFallbackLevel("L4_clean_shell", () => {
                   if (!firstLine.cleanShell) return { changed: false, skipReason: "disabled" }
-                  if (scrubIdentityUpfront || marvisEnvelopeUpfront) return { changed: false, skipReason: "upfront_active" }
+                  if (scrubIdentityUpfront || marvisEnvelopeUpfront || officialBridgeUpfront) return { changed: false, skipReason: "upfront_active" }
                   if (!normalizedBaseJson) return { changed: false, skipReason: "no_json" }
                   const { baseJson, muxRes, foldedChanged } = prepareFallbackBase()
                   const cleanRes = withCleanShell(baseJson, endpointPath)
@@ -1417,7 +1461,7 @@ export function loaderHook(input, options = {}) {
                 // （严禁 L6 丢 system、严禁 L7 删减工具目录）
                 const l5Res = await runFallbackLevel("L5_scrub_identity", () => {
                   if (!firstLine.scrubIdentity) return { changed: false, skipReason: "disabled" }
-                  if (marvisEnvelopeUpfront) return { changed: false, skipReason: "upfront_active" }
+                  if (marvisEnvelopeUpfront || officialBridgeUpfront) return { changed: false, skipReason: "upfront_active" }
                   if (!normalizedBaseJson) return { changed: false, skipReason: "no_json" }
                   const scrubRes = withIdentityScrubbed(normalizedBaseJson, { fallbackFirstLine: firstLine.text })
                   const { baseJson, muxRes, foldedChanged } = prepareFallbackBase(scrubRes.json)
@@ -1449,6 +1493,7 @@ export function loaderHook(input, options = {}) {
                 // 拍平纯文本块数组，并在 messages[0] 补回单行官方 system 锚点（严禁 L6/L7 降级）
                 const l5bRes = await runFallbackLevel("L5b_marvis_envelope", () => {
                   if (!firstLine.marvisEnvelope) return { changed: false, skipReason: "disabled" }
+                  if (officialBridgeUpfront) return { changed: false, skipReason: "upfront_active" }
                   if (!normalizedBaseJson) return { changed: false, skipReason: "no_json" }
                   const scrubRes = firstLine.scrubIdentity
                     ? withIdentityScrubbed(normalizedBaseJson, { fallbackFirstLine: firstLine.text })
@@ -1481,6 +1526,40 @@ export function loaderHook(input, options = {}) {
                   }
                 })
                 if (l5bRes) return l5bRes
+
+                // L5c：官方桌面模板前缀 + 文本工具桥接 —— 满足 2027-01-01 上游新规
+                // （messages[0] 逐字 OFFICIAL_SYSTEM_PREFIX + 无 tools 数组），同时 100% 保留系统指令与工具目录
+                const l5cRes = await runFallbackLevel("L5c_official_bridge", () => {
+                  if (!firstLine.officialBridge) return { changed: false, skipReason: "disabled" }
+                  if (firstLine.mode === "off" && !firstLine.hasExplicitOfficialBridge) {
+                    return { changed: false, skipReason: "disabled" }
+                  }
+                  if (officialBridgeUpfront) return { changed: false, skipReason: "upfront_active" }
+                  if (!normalizedBaseJson) return { changed: false, skipReason: "no_json" }
+                  const scrubRes = firstLine.scrubIdentity
+                    ? withIdentityScrubbed(normalizedBaseJson, { fallbackFirstLine: firstLine.text })
+                    : { json: normalizedBaseJson, changed: false }
+                  const cleanRes = firstLine.cleanShell
+                    ? withCleanShell(scrubRes.json, endpointPath)
+                    : { json: scrubRes.json, changed: false }
+                  const bridgeRes = withOfficialBridge(cleanRes.json, {
+                    endpointPath,
+                    preserveSystemRole: firstLine.mode === "off",
+                  })
+                  if (!bridgeRes.changed) {
+                    return { changed: false, skipReason: "no_change" }
+                  }
+                  return {
+                    json: bridgeRes.json,
+                    changed: true,
+                    bridgedTools: bridgeRes.bridgedTools,
+                    allowedToolNames: bridgeRes.allowedToolNames,
+                    bridgeChanged: bridgeRes.changed,
+                    cleanChanged: cleanRes.changed,
+                    scrubChanged: scrubRes.changed,
+                  }
+                })
+                if (l5cRes) return l5cRes
                 return null
               })()
             } catch (err) {
@@ -1497,6 +1576,7 @@ export function loaderHook(input, options = {}) {
               if (meta.cleanChanged) updates.cleanShellUntil = until
               if (meta.scrubChanged) updates.scrubIdentityUntil = until
               if (meta.envChanged) updates.marvisEnvelopeUntil = until
+              if (meta.bridgeChanged) updates.officialBridgeUntil = until
               if (Object.keys(updates).length > 0) {
                 extendFallbackWindow(endpointPath, windowModel, updates)
               }
@@ -1508,6 +1588,7 @@ export function loaderHook(input, options = {}) {
             if (cleanShellUpfront) clearFallbackWindow(endpointPath, windowModel, ["cleanShellUntil"])
             if (scrubIdentityUpfront) clearFallbackWindow(endpointPath, windowModel, ["scrubIdentityUntil"])
             if (marvisEnvelopeUpfront) clearFallbackWindow(endpointPath, windowModel, ["marvisEnvelopeUntil"])
+            if (officialBridgeUpfront) clearFallbackWindow(endpointPath, windowModel, ["officialBridgeUntil"])
 
             // 所有适用的内容过滤级别耗尽（预算耗尽或没有更多可改写级别）：后续账号直接短路
             budget.contentFilterExhausted = true

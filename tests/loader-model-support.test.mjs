@@ -579,7 +579,7 @@ test("默认 blocked：403 后依次走换首行（L1）→ 折叠 system（L2�
     ]
     req.init.body = JSON.stringify(body)
     const res = await (await loaderOf()).fetch(req.url, req.init)
-    assert.equal(s.calls.length, 5, "原样一次、L1 首行兜底一次、L2 折叠 system 一次、L5 清洗折叠身份词一次、L5b 官方信封兜底一次")
+    assert.equal(s.calls.length, 6, "原样一次、L1 首行兜底一次、L2 折叠 system 一次、L5 清洗折叠身份词一次、L5b 官方信封兜底一次、L5c 官方模板兜底一次")
     const firstRetry = JSON.parse(s.calls[1].init.body)
     assert.equal(
       firstRetry.messages[0].content,
@@ -670,7 +670,7 @@ test("403 时首行已经是用户那句 → 跳过首行替换，直接走二�
     req.init.body = JSON.stringify(body)
     const res = await (await loaderOf()).fetch(req.url, req.init)
     assert.equal(res.status, 403)
-    assert.equal(s.calls.length, 2, "跳过重复的首行替换，只执行一次折叠兜底")
+    assert.equal(s.calls.length, 3, "跳过重复的首行替换，执行 L2 折叠与 L5c 官方模板兜底")
     const second = JSON.parse(s.calls[1].init.body)
     assert.equal(second.messages.some((m) => m.role === "system"), false)
     assert.ok(second.messages[0].content.startsWith(`<system>\n${sys}\n</system>\n\n`))
@@ -679,13 +679,13 @@ test("403 时首行已经是用户那句 → 跳过首行替换，直接走二�
   }
 })
 
-test("403 时请求无 system / developer / instructions → 不重试（只打一次）", async () => {
+test("403 时请求无 system / developer / instructions → 仅走 L5c 官方模板补全重试（打两次）", async () => {
   const s = stubFetch(() => upstreamError(403, { code: 403, msg: "非法请求", type: "permission_error" }))
   try {
     const req = requestFor("deepseek-v4-1-flash-261017")
     const res = await (await loaderOf()).fetch(req.url, req.init)
     assert.equal(res.status, 403)
-    assert.equal(s.calls.length, 1, "没有任何可折叠或替换的 system 内容，不再白打")
+    assert.equal(s.calls.length, 2, "2027-01-01 上游要求官方 system 模板，无 system 时仍走 L5c 兜底一次")
   } finally {
     s.restore()
   }

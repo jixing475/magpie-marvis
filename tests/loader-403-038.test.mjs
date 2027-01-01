@@ -349,8 +349,8 @@ test("L5b 官方信封兜底：当上游同时拦截无首条 system、折叠 XM
     })
 
     assert.equal(res.status, 200)
-    // L0 -> L1 -> L2 -> L3 -> L4 -> L5 -> L5b = 7 次（恰好在 DEFAULT_RETRY_BUDGET = 7 内完成自愈）
-    assert.equal(DEFAULT_RETRY_BUDGET, 7)
+    // L0 -> L1 -> L2 -> L3 -> L4 -> L5 -> L5b = 7 次（在 DEFAULT_RETRY_BUDGET = 8 内完成自愈）
+    assert.equal(DEFAULT_RETRY_BUDGET, 8)
     assert.equal(s.calls.length, 7)
 
     const l5bSent = JSON.parse(s.calls[6].init.body)
@@ -421,14 +421,14 @@ test("withMarvisEnvelope 保留含 image_url 的多模态 content 数组，且 m
 
   const s = stubFetch(() => upstream403({ code: 4100406, msg: "非法请求" }))
   try {
-    const loader = await loaderOf({}, { marvis_envelope_fallback: false })
+    const loader = await loaderOf({ official_bridge_fallback: false }, { marvis_envelope_fallback: false })
     const res = await loader.fetch(CHAT_URL, {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify(build0529TranslatedShapePayload()),
     })
     assert.equal(res.status, 403)
-    assert.equal(s.calls.length, 6, "关闭 marvis_envelope_fallback 时只尝试 L0..L5 共 6 次")
+    assert.equal(s.calls.length, 6, "关闭 marvis_envelope_fallback 与 official_bridge_fallback 时只尝试 L0..L5 共 6 次")
   } finally {
     s.restore()
   }
@@ -533,13 +533,13 @@ test("3 账号 failover 持续 403 时：总尝试封顶 7 次，且账号 2/3 �
     assert.equal(r1.status, 403)
     assert.equal(r2.status, 403)
     assert.equal(r3.status, 403)
-    assert.equal(s.calls.length, 7)
+    assert.equal(s.calls.length, 8)
 
     const saved = JSON.parse(readFileSync(evidencePath, "utf8"))
     assert.equal(saved.history.length, 1, "同一次 failover 短路应原地合并，不刷屏覆盖有效轨迹")
     assert.equal(saved.latest.requestedModel, "deepseek-v4-1-flash-261017-antidowngrade")
     assert.equal(saved.latest.model, "deepseek-v4-pro-external")
-    assert.equal(saved.latest.budget.used, 7)
+    assert.equal(saved.latest.budget.used, 8)
     assert.equal(saved.latest.budget.accountIndex, 3)
     assert.equal(saved.latest.budget.shortCircuitedAccounts, 2)
     assert.deepEqual(
@@ -552,11 +552,12 @@ test("3 账号 failover 持续 403 时：总尝试封顶 7 次，且账号 2/3 �
         "L4_clean_shell",
         "L5_scrub_identity",
         "L5b_marvis_envelope",
+        "L5c_official_bridge",
       ],
     )
     assert.deepEqual(saved.latest.outboundRequestShape.systemRoleIndices, [0])
     assert.equal(saved.latest.outboundRequestShape.wrapperTags.neutralEnvelope, true)
-    assert.equal(saved.latest.outboundRequestShape.wrapperTags.foldedSystemXml, false)
+    assert.equal(saved.latest.outboundRequestShape.toolCount, 0)
   } finally {
     s.restore()
   }
@@ -573,7 +574,7 @@ test("同账号并发两条相同请求各自拥有完整预算，且兜底中�
     ])
     assert.equal(a.status, 403)
     assert.equal(b.status, 403)
-    assert.equal(s1.calls.length, 14, "同一账号并发两条独立请求不得互相抢占重试预算")
+    assert.equal(s1.calls.length, DEFAULT_RETRY_BUDGET * 2, "同一账号并发两条独立请求不得互相抢占重试预算")
   } finally {
     s1.restore()
   }

@@ -466,6 +466,7 @@ test("自定义 retryBudget=3 时，单次请求最多出网 3 次（L3/L4/L5 �
       "L4_clean_shell",
       "L5_scrub_identity",
       "L5b_marvis_envelope",
+      "L5c_official_bridge",
     ])
   } finally {
     s.restore()
@@ -530,6 +531,7 @@ test("403 观测落盘与强脱敏：记录上游 status/code/各级结果，且
         "L4_clean_shell",
         "L5_scrub_identity",
         "L5b_marvis_envelope",
+        "L5c_official_bridge",
       ],
     )
 
