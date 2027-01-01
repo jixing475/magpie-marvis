@@ -5,13 +5,15 @@
 
 ## 0.3.8 — 2027-01-01
 
-**修（0.3.7 403 兜底与观测的 4 个阻断缺陷及 3 个 P2 边界）**
+**修（0.3.7 403 兜底与观测的 4 个阻断缺陷、3 个 P2 边界，以及持续 403/4100406 的漏网指纹、L5b 官方信封兜底与预算短路）**
 
-- 403 证据落盘加固：临时文件改为 `pid + 随机 hex` 后缀并以 `O_EXCL/O_NOFOLLOW` 创建、文件权限严格 `0600`、新建专用目录 `0700`；拒绝目标/父路径符号链接与 `..` 穿越路径；未闭合 `<system>` / `<system-reminder>` / `<available_tools>` 标签从标签截断到串尾脱敏，补充 `token` / `uin` / `sk-` 凭据脱敏
-- 身份词清洗保护 CLI 参数（`--agent` / `--provider` / `--model` 等）、行内反引号与围栏代码块不被误改；`<system>` 清洗只作用于插件折叠块并支持块内嵌套字面 `</system>` 全量清洗，不再误改普通用户正文里的字面 `<system>Claude Code</system>`
-- L4 官方顶层字段白名单按端点拆分：`/v1/messages` 保留 `thinking` / `output_config` / `stop_sequences` / `top_k`，`/v1/responses` 保留 `reasoning` / `text`（含 `text.format`）；L2–L5 的 30 分钟粘性前置窗口按 `(endpointPath, model)` 分桶，不再污染其他模型或端点
-- 403 重试预算只计内容过滤 403 尝试：账号 1 的 401/404/503 等不再消耗后续账号预算、不再被伪造成 `403 content_filtered`；所有适用级别耗尽后后续账号 0 出网短路且不重写证据历史；兜底重试命中风控（4100404）、登录过期（401）、模型不可用（4130001/404）或其它上游错误时立即中止并透出真实错误；每次尝试续期 caller 预算桶 TTL
-- 修复折叠会话中途 `system`/`developer` 后产生连续 `role:"user"` 消息；修复数组形态 `system` content 已改写首行时 L1 仍白打一次；`first_line_fallback=false` 不再连带关闭 L4 `clean_shell_fallback` 与 L5 `scrub_identity_fallback`
+- 403 证据落盘加固：临时文件改为 `pid + 随机 hex` 后缀并以 `O_EXCL/O_NOFOLLOW` 创建、文件权限严格 `0600`、新建专用目录 `0700`；拒绝目标/父路径符号链接与 `..` 穿越路径（非测试态拒绝相对路径与 `~/.cache/magpie` 之外绝对路径）；未闭合 `<system>` / `<system-reminder>` / `<available_tools>` 与 `[System Instructions]` / `[Context Note]` / `[Tool Definitions]` 标签从标签截断到串尾脱敏，补充 `token` / `uin` / `sk-` 凭据脱敏
+- 身份词清洗保护 CLI 参数（`--agent` / `--provider` / `--model` 等）、行内反引号与闭合围栏代码块不被误改；`<system>` 清洗只作用于插件折叠块并支持嵌套 `<system>` / `</system>` 深度平衡全量清洗，按 `<available_tools> → <system> → <system-reminder>` 顺序隔离暂存，改用函数式 `replaceAll` 杜绝 bash `$'\n'` 示例（如 `Monitor` 工具）损坏工具 JSON，不误改普通用户正文字面标签，并补齐 `claude.com` / `anthropic.com`、`@anthropic-ai`、`us.anthropic.*`、`claude-(opus|sonnet|haiku|fable|code)-*`、句末/斜杠边界与 `Main branch (you will usually use this for PRs)` 等模板句清洗
+- 新增 L5b 官方信封兜底（`marvis_envelope_fallback`，默认开，零能力降级）：将折叠 XML 标签转为中性段落头、`__marvis_tool_dispatch` 重命名为无冲突中性函数名并移除顶层工具名 `enum`（完整工具定义与流式/非流式 `tool_calls` 解包 100% 保留）、拍平纯文本 `content` 块数组（保留 `image_url`）、仅在指令块内清洗第三方 `Co-Authored-By` 与 `armor` 锚点，并在 `messages[0]` 补回单行官方 `system` 锚点
+- L4 官方顶层字段白名单按端点拆分：`/v1/messages` 保留 `thinking` / `output_config` / `stop_sequences` / `top_k`，`/v1/responses` 保留 `reasoning` / `text`（含 `text.format`）；剥离多轮历史 `assistant` 内容块中的 `thinking` / `redacted_thinking`；L2–L5b 的 30 分钟粘性前置窗口按 `(endpointPath, canonicalModel)` 分桶，不再污染其他模型或端点
+- `callUpstream` 剥离调用方 SDK 可能透传的 `anthropic-*` / `openai-*` / `x-api-key` / 非官方 `x-stainless-*` 等第三方客户端请求头，保留 Marvis 官方 `llmHeaders`
+- 403 重试预算调整为默认 `7`（覆盖 `L0..L5b` 并对已发载荷去重），只计内容过滤 403 尝试：`200` 或初始 `401` / `404` / `503` 立即释放预算桶，同账号并发请求独立预算；所有适用级别耗尽后后续账号 0 出网短路并原地合并计数不覆盖 `latest.attempts`；兜底重试命中风控（4100404）、登录过期（401）、模型不可用（4130001/404）或其它上游错误时立即中止并透出真实错误；每次尝试续期 caller 预算桶 TTL
+- 补齐 `marvis-403-evidence.json` 的 `requestedModel` 与出站 `outboundRequestShape`（含 `arrayContentMessageCount` 与 `wrapperTags`）；修复折叠会话中途 `system`/`developer` 后产生连续 `role:"user"` 消息（前向合并至紧邻 `user`）；修复数组形态 `system` content 已改写首行时 L1 仍白打一次；`first_line_fallback=false` 不再连带关闭 L4/L5/L5b；L5 与 L5b 维持结构化先洗后折叠顺序
 
 ## 0.3.7 — 2027-01-01
 

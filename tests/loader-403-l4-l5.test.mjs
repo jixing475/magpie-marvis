@@ -405,7 +405,7 @@ test("L5 身份词清洗：清洗折叠 <system> / <system-reminder> / <availabl
 // ④ 重试预算（单请求上限 & 3 账号 failover 防放大）
 // ─────────────────────────────────────────────────────────────
 
-test("重试预算：3 个账号对同一 caller 请求依次 failover 时，总上游尝试次数严格封顶在 DEFAULT_RETRY_BUDGET（6 次，而非 3×6=18 次）", async () => {
+test("重试预算：3 个账号对同一 caller 请求依次 failover 时，总上游尝试次数严格封顶在 DEFAULT_RETRY_BUDGET（7 次，而非 3×7=21 次）", async () => {
   const evidencePath = makeTempEvidencePath()
   const s = stubFetch(() => upstream403({ code: 4100406, msg: "非法请求" }))
 
@@ -461,7 +461,12 @@ test("自定义 retryBudget=3 时，单次请求最多出网 3 次（L3/L4/L5 �
     assert.equal(saved.latest.budget.max, 3)
     assert.equal(saved.latest.budget.exhausted, true)
     const skippedByBudget = saved.latest.attempts.filter((a) => a.skipReason === "budget_exhausted").map((a) => a.level)
-    assert.deepEqual(skippedByBudget, ["L3_mux_tools", "L4_clean_shell", "L5_scrub_identity"])
+    assert.deepEqual(skippedByBudget, [
+      "L3_mux_tools",
+      "L4_clean_shell",
+      "L5_scrub_identity",
+      "L5b_marvis_envelope",
+    ])
   } finally {
     s.restore()
   }
@@ -524,6 +529,7 @@ test("403 观测落盘与强脱敏：记录上游 status/code/各级结果，且
         "L3_mux_tools",
         "L4_clean_shell",
         "L5_scrub_identity",
+        "L5b_marvis_envelope",
       ],
     )
 

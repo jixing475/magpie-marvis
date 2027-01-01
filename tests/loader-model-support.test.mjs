@@ -567,7 +567,7 @@ test("身份句不在 system 首行（第 2 行 / user 角色）→ 一个字节
 //   mode=always  每个请求都把首行换成 text
 // ─────────────────────────────────────────────────────────────
 
-test("默认 blocked：403 后依次走换首行（L1）→ 折叠 system（L2）→ 折叠身份词清洗（L5），全部失败才报 content_filtered", async () => {
+test("默认 blocked：403 后依次走换首行（L1）→ 折叠 system（L2）→ 折叠身份词清洗（L5）→ 官方信封兜底（L5b），全部失败才报 content_filtered", async () => {
   const s = stubFetch(() => upstreamError(403, { code: 403, msg: "非法请求", type: "permission_error" }))
   try {
     const req = requestFor("deepseek-v4-1-flash-261017")
@@ -579,7 +579,7 @@ test("默认 blocked：403 后依次走换首行（L1）→ 折叠 system（L2�
     ]
     req.init.body = JSON.stringify(body)
     const res = await (await loaderOf()).fetch(req.url, req.init)
-    assert.equal(s.calls.length, 4, "原样一次、L1 首行兜底一次、L2 折叠 system 一次、L5 清洗折叠身份词一次")
+    assert.equal(s.calls.length, 5, "原样一次、L1 首行兜底一次、L2 折叠 system 一次、L5 清洗折叠身份词一次、L5b 官方信封兜底一次")
     const firstRetry = JSON.parse(s.calls[1].init.body)
     assert.equal(
       firstRetry.messages[0].content,
@@ -602,6 +602,16 @@ test("默认 blocked：403 后依次走换首行（L1）→ 折叠 system（L2�
       fifthLevelRetry.messages[0].content,
       `<system>\nYou are Marvis, Tencent's AI assistant.\nExtra line stays.\n</system>\n\n${body.messages[1].content}`,
       "五级兜底清洗折叠 <system> 内的第三方客户端身份词",
+    )
+    const envelopeRetry = JSON.parse(s.calls[4].init.body)
+    assert.deepEqual(envelopeRetry.messages[0], {
+      role: "system",
+      content: "You are Marvis, Tencent's AI assistant.",
+    })
+    assert.equal(
+      envelopeRetry.messages[1].content,
+      `[System Instructions]\nExtra line stays.\n[/System Instructions]\n\n${body.messages[1].content}`,
+      "L5b 补回单行官方 system 锚点并将折叠 XML 标签转为中性段落头",
     )
     assert.equal(res.status, 403)
     assert.equal((await res.json()).error.code, "content_filtered", "全部兜底均被拦时才给诊断")

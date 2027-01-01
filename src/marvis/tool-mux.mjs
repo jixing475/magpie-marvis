@@ -13,10 +13,34 @@
 //      同时兼容非流式 JSON（chat / anthropic / responses）及模型直接输出原工具名的直通情形。
 
 export const MUX_TOOL_NAME = "__marvis_tool_dispatch"
+export const NEUTRAL_MUX_TOOL_NAMES = Object.freeze([
+  "call_tool",
+  "invoke_tool",
+  "execute_tool",
+  "run_tool_action",
+])
 export const MAX_NATIVE_TOOLS = 2
 
 const MUX_DESCRIPTION =
   "Invoke one of the tools declared in <available_tools> by its exact tool name and JSON arguments object."
+
+/**
+ * 选一个与调用方原有工具名均不冲突的中性分发工具名（L5b 去 `__marvis_tool_dispatch` 指纹用）。
+ * @param {Iterable<string>} [existingToolNames]
+ * @returns {string}
+ */
+export function pickNeutralMuxToolName(existingToolNames) {
+  const used = new Set()
+  for (const n of existingToolNames ?? []) {
+    if (typeof n === "string" && n) used.add(n)
+  }
+  for (const candidate of NEUTRAL_MUX_TOOL_NAMES) {
+    if (!used.has(candidate)) return candidate
+  }
+  let idx = 1
+  while (used.has(`call_tool_${idx}`)) idx += 1
+  return `call_tool_${idx}`
+}
 
 /**
  * 若 tool_choice 强制指定了某一个具体工具名，返回该名字；否则返回 ""。
@@ -85,21 +109,52 @@ function inspectTool(tool) {
 }
 
 /**
+ * 定位首条 user 文本开头折叠 `<system>\n...\n</system>\n\n` 的真实闭合边界：
+ * 对齐嵌套 `<system>\n` 与 `\n</system>` 深度，防止提示词正文内出现示例 `</system>` 时提前截断。
+ *
+ * @param {string} existing
+ * @returns {number} 闭合 `\n</system>\n\n` 之后的切分偏移；未命中返回 -1
+ */
+function findLeadingFoldedSystemEnd(existing) {
+  if (!existing.startsWith("<system>\n")) return -1
+  let depth = 1
+  let pos = "<system>\n".length
+  let lastBoundaryEnd = -1
+  while (pos < existing.length) {
+    const nextOpen = existing.indexOf("<system>\n", pos)
+    const nextClose = existing.indexOf("\n</system>", pos)
+    if (nextClose < 0) break
+    if (nextOpen >= 0 && nextOpen < nextClose) {
+      depth += 1
+      pos = nextOpen + "<system>\n".length
+      continue
+    }
+    const afterClose = nextClose + "\n</system>".length
+    const hasDoubleNewline = existing.slice(afterClose, afterClose + 2) === "\n\n"
+    if (hasDoubleNewline) {
+      lastBoundaryEnd = afterClose + 2
+    }
+    if (depth > 0) depth -= 1
+    pos = afterClose
+    if (depth === 0 && hasDoubleNewline) {
+      return afterClose + 2
+    }
+  }
+  return lastBoundaryEnd
+}
+
+/**
  * 将 `<available_tools>` 插入首条 user 文本：若开头已有 `<system>...</system>\n\n`，
- * 紧贴在 `</system>\n\n` 之后插入，确保 `<system>` 与 `<available_tools>` 共同组成稳定缓存前缀。
+ * 紧贴在真实外层 `</system>\n\n` 之后插入，确保 `<system>` 与 `<available_tools>` 共同组成稳定缓存前缀。
  *
  * @param {string} existing
  * @param {string} catalogPrefix
  * @returns {string}
  */
 function insertCatalogIntoText(existing, catalogPrefix) {
-  if (existing.startsWith("<system>\n")) {
-    const closeMarker = "\n</system>\n\n"
-    const idx = existing.indexOf(closeMarker)
-    if (idx >= 0) {
-      const cut = idx + closeMarker.length
-      return existing.slice(0, cut) + catalogPrefix + existing.slice(cut)
-    }
+  const cut = findLeadingFoldedSystemEnd(existing)
+  if (cut > 0) {
+    return existing.slice(0, cut) + catalogPrefix + existing.slice(cut)
   }
   return catalogPrefix + existing
 }
@@ -244,11 +299,13 @@ export function withToolsMultiplexed(json) {
  *
  * @param {string} rawName
  * @param {string} rawArguments
+ * @param {string} [dispatchToolName]
  * @returns {{ name: string, arguments: string }}
  */
-export function unwrapDispatchedCall(rawName, rawArguments) {
+export function unwrapDispatchedCall(rawName, rawArguments, dispatchToolName = MUX_TOOL_NAME) {
+  const targetMuxName = dispatchToolName || MUX_TOOL_NAME
   const safeArgs = typeof rawArguments === "string" ? rawArguments : JSON.stringify(rawArguments ?? {})
-  if (rawName !== MUX_TOOL_NAME) {
+  if (rawName !== targetMuxName && rawName !== MUX_TOOL_NAME) {
     return { name: rawName, arguments: safeArgs }
   }
   let parsed = null
@@ -290,9 +347,11 @@ export function unwrapDispatchedCall(rawName, rawArguments) {
 /**
  * 解包非流式 JSON 响应（覆盖 chat / anthropic / responses 三种响应形状）。
  * @param {string} text
+ * @param {string} [dispatchToolName]
  * @returns {string}
  */
-function rewriteJsonResponseText(text) {
+function rewriteJsonResponseText(text, dispatchToolName = MUX_TOOL_NAME) {
+  const targetMuxName = dispatchToolName || MUX_TOOL_NAME
   let parsed = null
   try {
     parsed = JSON.parse(text)
@@ -309,7 +368,7 @@ function rewriteJsonResponseText(text) {
       let tcChanged = false
       const nextTcs = tcs.map((tc) => {
         if (!tc?.function || typeof tc.function.name !== "string") return tc
-        const unwrapped = unwrapDispatchedCall(tc.function.name, tc.function.arguments ?? "{}")
+        const unwrapped = unwrapDispatchedCall(tc.function.name, tc.function.arguments ?? "{}", targetMuxName)
         if (unwrapped.name === tc.function.name && unwrapped.arguments === tc.function.arguments) return tc
         tcChanged = true
         return {
@@ -331,8 +390,10 @@ function rewriteJsonResponseText(text) {
   if (Array.isArray(parsed.content)) {
     let blockChanged = false
     const content = parsed.content.map((block) => {
-      if (!block || block.type !== "tool_use" || block.name !== MUX_TOOL_NAME) return block
-      const unwrapped = unwrapDispatchedCall(block.name, JSON.stringify(block.input ?? {}))
+      if (!block || block.type !== "tool_use" || (block.name !== targetMuxName && block.name !== MUX_TOOL_NAME)) {
+        return block
+      }
+      const unwrapped = unwrapDispatchedCall(block.name, JSON.stringify(block.input ?? {}), targetMuxName)
       if (unwrapped.name === block.name) return block
       blockChanged = true
       let inputObj = {}
@@ -350,8 +411,10 @@ function rewriteJsonResponseText(text) {
   if (Array.isArray(parsed.output)) {
     let outChanged = false
     const output = parsed.output.map((item) => {
-      if (!item || item.type !== "function_call" || item.name !== MUX_TOOL_NAME) return item
-      const unwrapped = unwrapDispatchedCall(item.name, item.arguments ?? "{}")
+      if (!item || item.type !== "function_call" || (item.name !== targetMuxName && item.name !== MUX_TOOL_NAME)) {
+        return item
+      }
+      const unwrapped = unwrapDispatchedCall(item.name, item.arguments ?? "{}", targetMuxName)
       if (unwrapped.name === item.name && unwrapped.arguments === item.arguments) return item
       outChanged = true
       return { ...item, name: unwrapped.name, arguments: unwrapped.arguments }
@@ -370,8 +433,11 @@ function rewriteJsonResponseText(text) {
  *   · 首字符为 `{` / `[` → 按非流式 JSON 在 flush 阶段整体解包；
  *   · 其余（`data:` / `:` / `event:`）→ 按 SSE 逐行实时流式处理，文本与思考 token 零延迟直出，
  *     仅聚合 delta.tool_calls 并在 finish_reason / [DONE] / 流结束前还原为真实工具名与参数。
+ *
+ * @param {string} [dispatchToolName]
  */
-function createMuxUnwrapStream() {
+function createMuxUnwrapStream(dispatchToolName = MUX_TOOL_NAME) {
+  const targetMuxName = dispatchToolName || MUX_TOOL_NAME
   const decoder = new TextDecoder()
   const encoder = new TextEncoder()
 
@@ -396,7 +462,7 @@ function createMuxUnwrapStream() {
     pendingByChoice.delete(cIdx)
     const sorted = [...toolMap.entries()].sort((a, b) => a[0] - b[0])
     for (const [tIdx, entry] of sorted) {
-      const unwrapped = unwrapDispatchedCall(entry.name, entry.arguments)
+      const unwrapped = unwrapDispatchedCall(entry.name, entry.arguments, targetMuxName)
       const startChunk = {
         ...lastEnvelope,
         choices: [
@@ -589,7 +655,7 @@ function createMuxUnwrapStream() {
         mode = trimmed[0] === "{" || trimmed[0] === "[" ? "json" : "sse"
       }
       if (mode === "json") {
-        emitText(controller, rewriteJsonResponseText(rawBuffer))
+        emitText(controller, rewriteJsonResponseText(rawBuffer, targetMuxName))
         rawBuffer = ""
         return
       }
@@ -604,13 +670,14 @@ function createMuxUnwrapStream() {
  * 不在 `fetch` 内消费完整流（立即返回管道化后的 `Response`）。
  *
  * @param {Response} response
+ * @param {string} [dispatchToolName]
  * @returns {Response}
  */
-export function unwrapMultiplexedResponse(response) {
+export function unwrapMultiplexedResponse(response, dispatchToolName = MUX_TOOL_NAME) {
   if (!response?.body) return response
   const headers = new Headers(response.headers)
   headers.delete("content-length")
-  return new Response(response.body.pipeThrough(createMuxUnwrapStream()), {
+  return new Response(response.body.pipeThrough(createMuxUnwrapStream(dispatchToolName)), {
     status: response.status,
     statusText: response.statusText,
     headers,
