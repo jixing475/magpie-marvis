@@ -217,6 +217,16 @@ export const PLUGIN_OPTIONS = Object.freeze([
     default: true,
     placement: "top",
   }),
+  Object.freeze({
+    key: "marvis_envelope_fallback",
+    label: "Normalize envelope & anchor system on 403 (L5b)",
+    labels: {
+      zh: "403 时启用官方信封兜底（L5b）",
+      "zh-TW": "403 時啟用官方信封兜底（L5b）",
+    },
+    default: true,
+    placement: "top",
+  }),
 ])
 
 /**

@@ -53,11 +53,17 @@ export function redactDiagnosticText(raw, maxChars = MAX_SNIPPET_CHARS) {
   s = s.replace(/<\s*system-reminder(?![\w-])[\s\S]*$/i, "[REDACTED_PROMPT]")
   s = s.replace(/<\s*available_tools(?![\w-])[\s\S]*$/i, "[REDACTED_TOOLS]")
   s = s.replace(/<\s*system(?![\w-])[\s\S]*$/i, "[REDACTED_PROMPT]")
+  s = s.replace(/\[System Instructions\][\s\S]*\[\/System Instructions\]/gi, "[REDACTED_PROMPT]")
+  s = s.replace(/\[Context Note\][\s\S]*\[\/Context Note\]/gi, "[REDACTED_PROMPT]")
+  s = s.replace(/\[Tool Definitions\][\s\S]*\[\/Tool Definitions\]/gi, "[REDACTED_TOOLS]")
+  s = s.replace(/\[System Instructions\][\s\S]*$/i, "[REDACTED_PROMPT]")
+  s = s.replace(/\[Context Note\][\s\S]*$/i, "[REDACTED_PROMPT]")
+  s = s.replace(/\[Tool Definitions\][\s\S]*$/i, "[REDACTED_TOOLS]")
 
   // 显式凭据前缀与 Bearer / JWT
   s = s.replace(/\bBearer\s+[A-Za-z0-9._~+/-]+=*/gi, "Bearer [REDACTED_TOKEN]")
   s = s.replace(/\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}(?:\.[A-Za-z0-9_-]+)?/g, "[REDACTED_JWT]")
-  s = s.replace(/\b(?:mv|sk|rk|pk|ak)_[A-Za-z0-9_-]{8,}\b/gi, "[REDACTED_TOKEN]")
+  s = s.replace(/\b(?:mv|sk|rk|pk|ak)[_-][A-Za-z0-9_-]{8,}\b/gi, "[REDACTED_TOKEN]")
   s = s.replace(/\bsk-[A-Za-z0-9._-]+/gi, "[REDACTED_TOKEN]")
 
   // 敏感键值（JSON 或 query/header 形态）
@@ -157,10 +163,17 @@ export function summarizeRequestShape(json, endpointOrOptions) {
       hasTopSystem: false,
       hasTopInstructions: false,
       messageCount: 0,
+      arrayContentMessageCount: 0,
       systemRoleIndices: [],
       midConversationSystemCount: 0,
       toolCount: 0,
       stream: false,
+      wrapperTags: {
+        foldedSystemXml: false,
+        systemReminderXml: false,
+        availableToolsXml: false,
+        neutralEnvelope: false,
+      },
     }
   }
   const obj = /** @type {Record<string, any>} */ (json)
@@ -171,6 +184,26 @@ export function summarizeRequestShape(json, endpointOrOptions) {
   const systemRoleIndices = []
   let seenNonSystem = false
   let midConversationSystemCount = 0
+  let arrayContentMessageCount = 0
+  let foldedSystemXml = false
+  let systemReminderXml = false
+  let availableToolsXml = false
+  let neutralEnvelope = false
+
+  const scanTextTags = (s) => {
+    if (typeof s !== "string" || !s) return
+    if (s.includes("<system>")) foldedSystemXml = true
+    if (s.includes("<system-reminder>")) systemReminderXml = true
+    if (s.includes("<available_tools>")) availableToolsXml = true
+    if (
+      s.includes("[System Instructions]") ||
+      s.includes("[Context Note]") ||
+      s.includes("[Tool Definitions]")
+    ) {
+      neutralEnvelope = true
+    }
+  }
+
   for (let i = 0; i < msgs.length; i += 1) {
     const m = msgs[i]
     const isSys = Boolean(m && typeof m === "object" && (m.role === "system" || m.role === "developer"))
@@ -180,17 +213,38 @@ export function summarizeRequestShape(json, endpointOrOptions) {
     } else if (m && typeof m === "object") {
       seenNonSystem = true
     }
+    if (m && typeof m === "object") {
+      if (Array.isArray(m.content)) {
+        arrayContentMessageCount += 1
+        for (const blk of m.content) {
+          if (blk && typeof blk === "object" && typeof blk.text === "string") {
+            scanTextTags(blk.text)
+          }
+        }
+      } else if (typeof m.content === "string") {
+        scanTextTags(m.content)
+      }
+    }
   }
+  if (typeof obj.input === "string") scanTextTags(obj.input)
+
   return {
     topKeys,
     unofficialTopKeys,
     hasTopSystem: obj.system !== undefined,
     hasTopInstructions: typeof obj.instructions === "string" && obj.instructions.length > 0,
     messageCount: msgs.length,
+    arrayContentMessageCount,
     systemRoleIndices: systemRoleIndices.slice(0, 32),
     midConversationSystemCount,
     toolCount: Array.isArray(obj.tools) ? obj.tools.length : 0,
     stream: Boolean(obj.stream),
+    wrapperTags: {
+      foldedSystemXml,
+      systemReminderXml,
+      availableToolsXml,
+      neutralEnvelope,
+    },
   }
 }
 
@@ -329,10 +383,41 @@ export function recordForbiddenEvidence(entry, options) {
     } catch {
       /* 首次写入或旧文件损坏时重建 */
     }
-    const nextHistory = [entry, ...history].slice(0, MAX_EVIDENCE_HISTORY)
+    const { shortCircuited, ...cleanEntry } = entry ?? {}
+    const head = history[0]
+    const isSameFailoverShortCircuit =
+      Boolean(shortCircuited) &&
+      head &&
+      typeof head === "object" &&
+      cleanEntry?.budget?.callerHash &&
+      cleanEntry.budget.callerHash !== "unhashed" &&
+      head?.budget?.callerHash === cleanEntry.budget.callerHash
+
+    // 同一次 failover 的后续短路账号只原地合并预算计数，不覆盖首账号完整 L0..L5b 轨迹；
+    // 若当前队首已不是同一 callerHash（无关请求），短路记录直接跳过不刷屏。
+    if (shortCircuited && !isSameFailoverShortCircuit) {
+      return filePath
+    }
+
+    let latest = cleanEntry
+    let nextHistory
+    if (isSameFailoverShortCircuit) {
+      latest = {
+        ...head,
+        lastShortCircuitAt: cleanEntry.at,
+        budget: {
+          ...head.budget,
+          ...cleanEntry.budget,
+        },
+      }
+      nextHistory = [latest, ...history.slice(1)].slice(0, MAX_EVIDENCE_HISTORY)
+    } else {
+      nextHistory = [cleanEntry, ...history].slice(0, MAX_EVIDENCE_HISTORY)
+    }
+
     const payload = {
-      updatedAt: entry.at,
-      latest: entry,
+      updatedAt: cleanEntry.at,
+      latest,
       history: nextHistory,
     }
     tmpPath = `${filePath}.tmp.${process.pid}.${randomBytes(6).toString("hex")}`
