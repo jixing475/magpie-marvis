@@ -131,7 +131,8 @@ function parseToolCallInner(inner, allowedToolNames) {
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null
   const name = typeof parsed.name === "string" ? parsed.name.trim() : ""
   if (!name) return null
-  if (allowedToolNames && allowedToolNames.size > 0 && !allowedToolNames.has(name)) {
+  // B1 fail-closed: 必须显式提供非空 allowedToolNames Set，空 Set 或缺失一律拒绝
+  if (!(allowedToolNames instanceof Set) || allowedToolNames.size === 0 || !allowedToolNames.has(name)) {
     return null
   }
   const rawArgs = parsed.arguments ?? parsed.input ?? {}
@@ -237,8 +238,11 @@ export function withOfficialBridge(json, options = {}) {
       ? options.officialPrefix
       : OFFICIAL_SYSTEM_PREFIX
   const preserveSystemRole = options.preserveSystemRole === true
-  const isMessagesEndpoint = /\/messages\/?$/.test(endpointPathOf(options))
-  const isResponsesEndpoint = /\/responses\/?$/.test(endpointPathOf(options))
+  const endpointPath = endpointPathOf(options)
+  const isMessagesEndpoint = /\/messages\/?$/.test(endpointPath)
+  const isResponsesEndpoint = /\/responses\/?$/.test(endpointPath)
+  // P2: 仅对 OpenAI /v1/chat/completions 端点桥接 tools（unwrapBridgedResponse 仅支持 choices[]）
+  const canBridgeTools = !isMessagesEndpoint && !isResponsesEndpoint
 
   const out = { ...json }
   let changed = false
@@ -248,32 +252,38 @@ export function withOfficialBridge(json, options = {}) {
 
   // 1. 提取全部声明的工具（兼容 OpenAI / Responses / Anthropic 形状），不丢弃任何有效工具
   const defs = []
-  if (Array.isArray(out.tools) && out.tools.length > 0) {
-    for (const tool of out.tools) {
-      const def = toolDefinitionOf(tool)
-      if (def) defs.push(def)
+  if (canBridgeTools) {
+    if (Array.isArray(out.tools) && out.tools.length > 0) {
+      for (const tool of out.tools) {
+        const def = toolDefinitionOf(tool)
+        if (def) defs.push(def)
+      }
     }
-  }
-  if (Array.isArray(out.functions) && out.functions.length > 0) {
-    for (const fn of out.functions) {
-      const def = toolDefinitionOf(fn)
-      if (def && !defs.some((d) => d.name === def.name)) defs.push(def)
+    if (Array.isArray(out.functions) && out.functions.length > 0) {
+      for (const fn of out.functions) {
+        const def = toolDefinitionOf(fn)
+        if (def && !defs.some((d) => d.name === def.name)) defs.push(def)
+      }
     }
   }
 
   const originalToolChoice = out.tool_choice ?? out.function_call
-  const hasAnyToolField =
-    "tools" in out || "tool_choice" in out || "parallel_tool_calls" in out || "functions" in out || "function_call" in out
-  if (hasAnyToolField) {
-    delete out.tools
-    delete out.tool_choice
-    delete out.parallel_tool_calls
-    delete out.functions
-    delete out.function_call
-    changed = true
+  if (canBridgeTools) {
+    const hasAnyToolField =
+      "tools" in out || "tool_choice" in out || "parallel_tool_calls" in out || "functions" in out || "function_call" in out
+    if (hasAnyToolField) {
+      delete out.tools
+      delete out.tool_choice
+      delete out.parallel_tool_calls
+      delete out.functions
+      delete out.function_call
+      changed = true
+    }
   }
 
-  const catalogBlock = defs.length > 0 ? buildToolCatalogBlock(defs, originalToolChoice) : null
+  // B1: 仅当存在声明工具且 tool_choice !== "none" 时启用文本工具桥接与响应解析
+  const allowToolBridging = canBridgeTools && defs.length > 0 && originalToolChoice !== "none"
+  const catalogBlock = allowToolBridging ? buildToolCatalogBlock(defs, originalToolChoice) : null
   if (catalogBlock) {
     bridgedTools = true
     allowedToolNames = catalogBlock.allowedToolNames
@@ -326,19 +336,21 @@ export function withOfficialBridge(json, options = {}) {
       nextMsgs.push(msg)
     }
 
-    // 仅在需要去 tools（含历史 tool_calls/role:tool）时摊平工具历史
-    const hasToolHistory = nextMsgs.some(
-      (m) =>
-        m.role === "tool" ||
-        m.role === "function" ||
-        (m.role === "assistant" && (Array.isArray(m.tool_calls) || m.function_call)),
-    )
+    // 仅在 /v1/chat/completions 去 tools（含历史 tool_calls/role:tool）时摊平工具历史；
+    // B1: 摊平历史本身不得置位 bridgedTools（避免无工具/tool_choice:"none" 轮次挂上响应解析器）
+    const hasToolHistory =
+      canBridgeTools &&
+      nextMsgs.some(
+        (m) =>
+          m.role === "tool" ||
+          m.role === "function" ||
+          (m.role === "assistant" && (Array.isArray(m.tool_calls) || m.function_call)),
+      )
     let processedMsgs = nextMsgs
     if (bridgedTools || hasToolHistory) {
       const flatRes = flattenToolHistoryMessages(nextMsgs)
       processedMsgs = flatRes.messages
       if (flatRes.changed) changed = true
-      if (flatRes.changed) bridgedTools = bridgedTools || hasToolHistory
     }
 
     const merged = mergeAdjacentUserTurns(processedMsgs, "text")
@@ -427,6 +439,102 @@ export function withOfficialBridge(json, options = {}) {
 }
 
 /**
+ * 在 `<tool_call>` 之后定位配对的 JSON 对象与 `</tool_call>`（JSON 字符串与花括号深度感知）。
+ *   · 忽略 JSON 字符串字面量内部的 `</tool_call>` 与 `<tool_call>`（Probe 3B）；
+ *   · 若外层不是合法 JSON 起始（或括号外出现嵌套 `<tool_call>`），返回 `nested` 让调用方从内层重试（Probe 3A）。
+ *
+ * @param {string} str        从 `<tool_call>` 结束位置开始的子串
+ * @param {boolean} isFinal   是否已到文本/流末尾
+ * @returns {{ kind: "complete", jsonText: string, endIdx: number } | { kind: "nested", nextOpenIdx: number } | { kind: "literal", endIdx: number } | { kind: "incomplete" }}
+ */
+function findToolCallEnd(str, isFinal) {
+  let i = 0
+  while (i < str.length && /\s/.test(str[i])) i += 1
+  if (i >= str.length) return { kind: "incomplete" }
+
+  const fallbackNonJson = () => {
+    const lower = str.toLowerCase()
+    const nextOpen = lower.indexOf(OPEN_TAG_LOWER)
+    const nextClose = lower.indexOf(CLOSE_TAG_LOWER)
+    if (nextOpen >= 0 && (nextClose < 0 || nextOpen < nextClose)) {
+      return { kind: "nested", nextOpenIdx: nextOpen }
+    }
+    if (nextClose >= 0) {
+      return { kind: "literal", endIdx: nextClose + CLOSE_TAG.length }
+    }
+    return isFinal ? { kind: "literal", endIdx: str.length } : { kind: "incomplete" }
+  }
+
+  if (str[i] !== "{") {
+    return fallbackNonJson()
+  }
+
+  const jsonStart = i
+  let depth = 0
+  let inString = false
+  let escaped = false
+  let j = i
+  while (j < str.length) {
+    const ch = str[j]
+    if (inString) {
+      if (escaped) {
+        escaped = false
+      } else if (ch === "\\") {
+        escaped = true
+      } else if (ch === '"') {
+        inString = false
+      }
+      j += 1
+      continue
+    }
+    if (ch === '"') {
+      inString = true
+      j += 1
+      continue
+    }
+    if (ch === "<" && str.slice(j, j + OPEN_TAG.length).toLowerCase() === OPEN_TAG_LOWER) {
+      return { kind: "nested", nextOpenIdx: j }
+    }
+    if (ch === "{") {
+      depth += 1
+      j += 1
+      continue
+    }
+    if (ch === "}") {
+      depth -= 1
+      j += 1
+      if (depth === 0) {
+        const jsonText = str.slice(jsonStart, j)
+        let k = j
+        while (k < str.length && /\s/.test(str[k])) k += 1
+        if (k >= str.length) return isFinal ? { kind: "literal", endIdx: str.length } : { kind: "incomplete" }
+        const tail = str.slice(k)
+        const tailLower = tail.toLowerCase()
+        if (tailLower.startsWith(CLOSE_TAG_LOWER)) {
+          return { kind: "complete", jsonText, endIdx: k + CLOSE_TAG.length }
+        }
+        if (!isFinal && CLOSE_TAG_LOWER.startsWith(tailLower)) {
+          return { kind: "incomplete" }
+        }
+        return fallbackNonJson()
+      }
+      continue
+    }
+    j += 1
+  }
+
+  if (isFinal) {
+    const lower = str.toLowerCase()
+    const nextOpen = lower.indexOf(OPEN_TAG_LOWER, jsonStart)
+    if (nextOpen >= 0) return { kind: "nested", nextOpenIdx: nextOpen }
+    const nextClose = lower.indexOf(CLOSE_TAG_LOWER, jsonStart)
+    if (nextClose >= 0) return { kind: "literal", endIdx: nextClose + CLOSE_TAG.length }
+    return { kind: "literal", endIdx: str.length }
+  }
+  return { kind: "incomplete" }
+}
+
+/**
  * 从非流式文本中解析并剥离所有合法的 `<tool_call>{...}</tool_call>` 块。
  * 无效 JSON 或不在 allowedToolNames 白名单内的块保留原文本，绝不丢数据。
  *
@@ -436,19 +544,47 @@ export function withOfficialBridge(json, options = {}) {
  */
 export function extractBridgedToolCalls(text, allowedToolNames) {
   if (typeof text !== "string" || !text) return { content: text ?? "", toolCalls: [] }
-  const re = /<tool_call>([\s\S]*?)<\/tool_call>/gi
   const toolCalls = []
-  const cleaned = text.replace(re, (full, inner) => {
-    const parsed = parseToolCallInner(inner, allowedToolNames)
-    if (!parsed) return full
-    toolCalls.push({
-      id: `call_${randomUUID().replace(/-/g, "").slice(0, 24)}`,
-      type: "function",
-      function: parsed,
-    })
-    return ""
-  })
-  return { content: toolCalls.length > 0 ? cleaned.trim() : text, toolCalls }
+  let out = ""
+  let cursor = 0
+
+  while (cursor < text.length) {
+    const lower = text.toLowerCase()
+    const openIdx = lower.indexOf(OPEN_TAG_LOWER, cursor)
+    if (openIdx < 0) {
+      out += text.slice(cursor)
+      break
+    }
+    out += text.slice(cursor, openIdx)
+    const afterOpen = openIdx + OPEN_TAG.length
+    const rest = text.slice(afterOpen)
+    const match = findToolCallEnd(rest, true)
+    if (match.kind === "nested") {
+      out += text.slice(openIdx, afterOpen + match.nextOpenIdx)
+      cursor = afterOpen + match.nextOpenIdx
+      continue
+    }
+    if (match.kind === "complete") {
+      const parsed = parseToolCallInner(match.jsonText, allowedToolNames)
+      if (parsed) {
+        toolCalls.push({
+          id: `call_${randomUUID().replace(/-/g, "").slice(0, 24)}`,
+          type: "function",
+          function: parsed,
+        })
+        cursor = afterOpen + match.endIdx
+        continue
+      }
+      out += text.slice(openIdx, afterOpen + match.endIdx)
+      cursor = afterOpen + match.endIdx
+      continue
+    }
+    const endPos = match.kind === "literal" ? afterOpen + match.endIdx : text.length
+    out += text.slice(openIdx, endPos)
+    cursor = endPos
+  }
+
+  return { content: toolCalls.length > 0 ? out.trim() : text, toolCalls }
 }
 
 function rewriteJsonResponse(rawText, allowedToolNames) {
@@ -510,6 +646,9 @@ export function createBridgeUnwrapStream(allowedToolNames) {
   let suppressedBlankAfterData = false
   /** @type {Record<string, any>} */
   let lastEnvelope = { object: "chat.completion.chunk" }
+  /** @type {any} */
+  let pendingUsage = undefined
+  let emittedUsage = false
   /** @type {Map<number, { buf: string, inTag: boolean, toolIndex: number, emittedToolCall: boolean, emittedRole: boolean }>} */
   const choiceStates = new Map()
 
@@ -526,16 +665,21 @@ export function createBridgeUnwrapStream(allowedToolNames) {
     if (str) controller.enqueue(encoder.encode(str))
   }
 
-  const emitTextDelta = (controller, cIdx, text, env) => {
-    if (!text) return
+  const emitDeltaObj = (controller, cIdx, rawDelta, env) => {
+    if (!rawDelta || Object.keys(rawDelta).length === 0) return
     const st = stateOf(cIdx)
-    const delta = st.emittedRole ? { content: text } : { role: "assistant", content: text }
+    const delta = st.emittedRole ? { ...rawDelta } : { role: "assistant", ...rawDelta }
     st.emittedRole = true
     const chunk = {
       ...env,
       choices: [{ index: cIdx, delta, finish_reason: null }],
     }
     emitRaw(controller, `data: ${JSON.stringify(chunk)}\n\n`)
+  }
+
+  const emitTextDelta = (controller, cIdx, text, env) => {
+    if (!text) return
+    emitDeltaObj(controller, cIdx, { content: text }, env)
   }
 
   const emitToolCallDelta = (controller, cIdx, parsed, env) => {
@@ -583,26 +727,38 @@ export function createBridgeUnwrapStream(allowedToolNames) {
         }
         return
       }
-      const lower = st.buf.toLowerCase()
-      const closeIdx = lower.indexOf(CLOSE_TAG_LOWER)
-      if (closeIdx >= 0) {
-        const inner = st.buf.slice(0, closeIdx)
-        st.buf = st.buf.slice(closeIdx + CLOSE_TAG.length)
+      const isFinal = flushAll || st.buf.length > MAX_PENDING_TAG_CHARS
+      const match = findToolCallEnd(st.buf, isFinal)
+      if (match.kind === "incomplete") return
+      if (match.kind === "nested") {
+        emitTextDelta(controller, cIdx, `${OPEN_TAG}${st.buf.slice(0, match.nextOpenIdx)}`, env)
+        st.buf = st.buf.slice(match.nextOpenIdx)
         st.inTag = false
-        const parsed = parseToolCallInner(inner, allowedToolNames)
+        continue
+      }
+      if (match.kind === "complete") {
+        const rawSpan = `${OPEN_TAG}${st.buf.slice(0, match.endIdx)}`
+        st.buf = st.buf.slice(match.endIdx)
+        st.inTag = false
+        const parsed = parseToolCallInner(match.jsonText, allowedToolNames)
         if (parsed) {
           emitToolCallDelta(controller, cIdx, parsed, env)
         } else {
-          emitTextDelta(controller, cIdx, `${OPEN_TAG}${inner}${CLOSE_TAG}`, env)
+          emitTextDelta(controller, cIdx, rawSpan, env)
         }
         continue
       }
-      if (flushAll || st.buf.length > MAX_PENDING_TAG_CHARS) {
-        emitTextDelta(controller, cIdx, `${OPEN_TAG}${st.buf}`, env)
-        st.buf = ""
-        st.inTag = false
-      }
-      return
+      emitTextDelta(controller, cIdx, `${OPEN_TAG}${st.buf.slice(0, match.endIdx)}`, env)
+      st.buf = st.buf.slice(match.endIdx)
+      st.inTag = false
+    }
+  }
+
+  const flushPendingUsage = (controller) => {
+    if (pendingUsage !== undefined && !emittedUsage) {
+      emitRaw(controller, `data: ${JSON.stringify({ ...lastEnvelope, choices: [], usage: pendingUsage })}\n\n`)
+      emittedUsage = true
+      pendingUsage = undefined
     }
   }
 
@@ -630,6 +786,7 @@ export function createBridgeUnwrapStream(allowedToolNames) {
     const payload = line.slice(5).trim()
     if (payload === "[DONE]") {
       flushAllChoices(controller)
+      flushPendingUsage(controller)
       emitRaw(controller, "data: [DONE]\n\n")
       suppressedBlankAfterData = true
       return
@@ -645,10 +802,22 @@ export function createBridgeUnwrapStream(allowedToolNames) {
       emitRaw(controller, `${line}\n`)
       return
     }
-    const { choices, ...envelope } = obj
+    // B3: 剥离 usage，绝不存入 lastEnvelope，避免在 text/tool_call 分片重复发射
+    const { choices, usage, ...envelope } = obj
     if (Object.keys(envelope).length > 0) lastEnvelope = envelope
+    if (usage !== undefined && usage !== null) {
+      pendingUsage = usage
+    }
     if (choices.length === 0) {
-      emitRaw(controller, `data: ${JSON.stringify(obj)}\n\n`)
+      if (usage !== undefined && usage !== null) {
+        if (!emittedUsage) {
+          emitRaw(controller, `data: ${JSON.stringify({ ...envelope, choices: [], usage })}\n\n`)
+          emittedUsage = true
+          pendingUsage = undefined
+        }
+      } else {
+        emitRaw(controller, `data: ${JSON.stringify({ ...envelope, choices: [] })}\n\n`)
+      }
       suppressedBlankAfterData = true
       return
     }
@@ -660,6 +829,27 @@ export function createBridgeUnwrapStream(allowedToolNames) {
       const hasContent = delta && typeof delta.content === "string" && delta.content.length > 0
       const finishReason = choice?.finish_reason ?? null
 
+      // B3: 在所有分支透传 reasoning_content 及其他非 content/role delta 字段
+      if (delta && typeof delta === "object") {
+        const extraDelta = {}
+        for (const [k, v] of Object.entries(delta)) {
+          if (k === "content" || k === "role") continue
+          if (v === undefined || v === null || v === "") continue
+          extraDelta[k] = v
+        }
+        if (Object.keys(extraDelta).length > 0) {
+          emitDeltaObj(controller, cIdx, extraDelta, envelope)
+          if (finishReason === null && !hasContent) suppressedBlankAfterData = true
+        } else if (!hasContent && delta.role === "assistant" && !st.emittedRole && finishReason === null) {
+          st.emittedRole = true
+          emitRaw(
+            controller,
+            `data: ${JSON.stringify({ ...envelope, choices: [{ index: cIdx, delta: { role: "assistant" }, finish_reason: null }] })}\n\n`,
+          )
+          suppressedBlankAfterData = true
+        }
+      }
+
       if (hasContent) {
         st.buf += delta.content
         drainChoiceBuffer(controller, cIdx, envelope, false)
@@ -670,25 +860,15 @@ export function createBridgeUnwrapStream(allowedToolNames) {
         const nextFinish = finishReason === "stop" && st.emittedToolCall ? "tool_calls" : finishReason
         const finishChunk = {
           ...envelope,
+          ...(usage !== undefined && usage !== null && !emittedUsage ? { usage } : {}),
           choices: [{ index: cIdx, delta: {}, finish_reason: nextFinish }],
+        }
+        if (usage !== undefined && usage !== null && !emittedUsage) {
+          emittedUsage = true
+          pendingUsage = undefined
         }
         emitRaw(controller, `data: ${JSON.stringify(finishChunk)}\n\n`)
         suppressedBlankAfterData = true
-        continue
-      }
-      if (!hasContent && delta) {
-        const restDelta = { ...delta }
-        if (restDelta.role === "assistant") {
-          if (st.emittedRole) delete restDelta.role
-          else st.emittedRole = true
-        }
-        if (Object.keys(restDelta).length > 0) {
-          emitRaw(
-            controller,
-            `data: ${JSON.stringify({ ...envelope, choices: [{ index: cIdx, delta: restDelta, finish_reason: null }] })}\n\n`,
-          )
-          suppressedBlankAfterData = true
-        }
       }
     }
   }
@@ -725,6 +905,7 @@ export function createBridgeUnwrapStream(allowedToolNames) {
       if (mode === "sse") {
         drainSseLines(controller, true)
         flushAllChoices(controller)
+        flushPendingUsage(controller)
         return
       }
       if (rawBuffer.length > 0) {

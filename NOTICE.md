@@ -43,4 +43,11 @@
 - `magpie-loomy-auth` — https://github.com/MYCF711/magpie-loomy-auth
   - `tests/mount.test.mjs`：入口唯一函数导出 / 九钩子 / config / loader / usage 的挂载测试结构（`tests/mount.test.mjs`）
 
+## try2223/magpie-marvis-2api
+
+- 仓库：https://github.com/try2223/magpie-marvis-2api
+- 许可：MIT
+- 仓库 `LICENSE` 版权行：`Copyright (c) 2026 YOUR NAME`（仓内模板占位；项目作者及贡献者见该仓库提交记录）。
+- 吸收内容：`src/marvis/official-system.mjs` 中的 `OFFICIAL_SYSTEM_PREFIX`（3,535 字符，SHA-256 `541c94a65b35348fe9e63823c72563ab8995e6bcbef875a02ff7649729deedcd`）提取自该仓库 `src/marvis/official-system.mjs`（MIT）；其底层提示词文本本身源自腾讯 Marvis 桌面客户端原生系统提示词前缀，仅用于 `L5c` 403 兼容兜底。
+
 以上项目的版权归各自作者所有，按 MIT 许可使用。本项目自身同样以 MIT 许可发布，完整许可正文见 `LICENSE`。

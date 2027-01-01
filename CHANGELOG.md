@@ -3,6 +3,15 @@
 > 每个版本一节，**一条一行**，说用户能感知的变化。
 > 格式与规矩见 [UPDATING.md](./UPDATING.md)。
 
+## 0.3.9 — 2027-01-01
+
+**修（应对 2027-01-01 上游双新规：`messages[0]` 官方桌面前缀 + 拒绝非空 `tools`，新增 `L5c_official_bridge` 与 round-2 安全/解析加固）**
+
+- 实测确认 2027-01-01 起 `/v1/chat/completions` 上游新增两条硬门槛（`403 / 4100406`）：① `messages[0]`（`role:"system"`）必须逐字以 3,535 字符官方 Marvis 桌面系统前缀开头（改 1 字、缺失或短锚点均被拒）；② 拒绝任何非空 `tools` 数组（含单工具 `read_text`/`delete`/`invoke_mcp_tool` 及去 `type` 写法）
+- 新增 `src/marvis/official-system.mjs` 与 `src/marvis/tool-bridge.mjs`（`L5c_official_bridge`，`DEFAULT_RETRY_BUDGET` `7 → 8`，按 `(endpointPath, canonicalModel)` 独立 30m 粘性窗口）：100% 保留调用方原 `system` 指令与全部工具 schema，仅在 `/v1/chat/completions` 且存在声明工具且 `tool_choice !== "none"` 时把工具定义写入 `[Tool Definitions]` 并用 `<tool_call>{...}</tool_call>` 带内协议往返，不双重包裹 `__marvis_tool_dispatch`，并修复真实 Magpie 宿主 `option()` 对未声明键返回 `false` 误关 `L5c` 的问题
+- B1/B2/B3/P2 加固：`parseToolCallInner` 对缺失或空 `allowedToolNames` 一律 fail-closed，摊平历史工具调用/结果不再误挂响应解析器；热路径粘性窗口顺序对齐冷启动 `scrub → cleanShell → officialBridge`；`<tool_call>` 解析器改为 JSON 字符串与花括号深度感知（忽略字符串内 `</tool_call>`，支持外层未闭合嵌套重试）；SSE 流式转换透传 `delta.reasoning_content` 且 `usage` 最多输出一次；非 `/v1/chat/completions` 端点（`/v1/messages`、`/v1/responses`）不再剥离 `tools`
+- 安全与许可边界说明：`OFFICIAL_SYSTEM_PREFIX` 为腾讯 Marvis 桌面端原生系统提示词前缀（见 `NOTICE.md` MIT 来源归属），自带上游助手身份与拒绝行为规则，仅在 `L5c` 兜底及对应粘性窗口内启用；带内文本 `<tool_call>` 解析虽然做了 `allowedToolNames` 白名单 fail-closed 校验，但本质上仍受模型输出受不可信文本诱导的风险影响（高风险工具须继续依赖宿主侧确认/权限机制）
+
 ## 0.3.8 — 2027-01-01
 
 **修（0.3.7 403 兜底与观测的 4 个阻断缺陷、3 个 P2 边界，以及持续 403/4100406 的漏网指纹、L5b 官方信封兜底与预算短路）**

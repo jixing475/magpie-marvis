@@ -1082,22 +1082,8 @@ export function loaderHook(input, options = {}) {
                   changed = true
                 }
               }
-              if (firstLine.officialBridge && windows && now < windows.officialBridgeUntil) {
-                const bridgeRes = withOfficialBridge(json, {
-                  endpointPath,
-                  preserveSystemRole: firstLine.mode === "off",
-                })
-                if (bridgeRes.changed) {
-                  json = bridgeRes.json
-                  officialBridgeUpfront = true
-                  if (bridgeRes.bridgedTools) {
-                    bridgedUpfront = true
-                    upfrontBridgeToolNames = bridgeRes.allowedToolNames
-                  }
-                  changed = true
-                }
-              }
-              if (firstLine.mode !== "off" && !officialBridgeUpfront) {
+              const officialBridgeActive = Boolean(firstLine.officialBridge && windows && now < windows.officialBridgeUntil)
+              if (firstLine.mode !== "off" && !officialBridgeActive) {
                 if (windows && now < windows.foldSystemUntil) {
                   const folded = withSystemFoldedIntoUser(json)
                   if (folded !== json) {
@@ -1116,11 +1102,27 @@ export function loaderHook(input, options = {}) {
                   }
                 }
               }
-              if (firstLine.cleanShell && windows && now < windows.cleanShellUntil && !officialBridgeUpfront) {
+              // B2: 热路径顺序与冷启动 L5c 严格一致（scrub → cleanShell → officialBridge）
+              if (firstLine.cleanShell && windows && (now < windows.cleanShellUntil || officialBridgeActive)) {
                 const cleanRes = withCleanShell(json, endpointPath)
                 if (cleanRes.changed) {
                   json = cleanRes.json
                   cleanShellUpfront = true
+                  changed = true
+                }
+              }
+              if (officialBridgeActive) {
+                const bridgeRes = withOfficialBridge(json, {
+                  endpointPath,
+                  preserveSystemRole: firstLine.mode === "off",
+                })
+                if (bridgeRes.changed) {
+                  json = bridgeRes.json
+                  officialBridgeUpfront = true
+                  if (bridgeRes.bridgedTools) {
+                    bridgedUpfront = true
+                    upfrontBridgeToolNames = bridgeRes.allowedToolNames
+                  }
                   changed = true
                 }
               }
