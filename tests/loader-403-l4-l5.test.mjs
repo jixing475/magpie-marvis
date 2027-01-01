@@ -507,7 +507,7 @@ test("403 观测落盘与强脱敏：记录上游 status/code/各级结果，且
     const saved = JSON.parse(rawSaved)
 
     // 结构与状态码完整性断言
-    assert.equal(saved.latest.pluginVersion, "0.3.7")
+    assert.equal(saved.latest.pluginVersion, "0.3.8")
     assert.equal(saved.latest.endpoint, "/v1/chat/completions")
     assert.equal(saved.latest.finalUpstream.status, 403)
     assert.equal(saved.latest.finalUpstream.upstreamCode, 4100406)
@@ -567,4 +567,145 @@ test("纯函数单元锁：withCleanShell / scrubIdentityText / parseAndSanitize
   const diag = parseAndSanitizeUpstreamError(403, "plain text uskey=0123456789abcdef0123456789abcdef 非法请求")
   assert.equal(diag.status, 403)
   assert.equal(diag.bodySnippet.includes("0123456789abcdef0123456789abcdef"), false)
+})
+
+test("R2-B1 端到端 L5 + 粘性窗口：先洗后折叠，保留工具名/参数键/枚举与含字面 </system> 的用户正文，同时清洗中途 [user, system, user] 与 <system-reminder>", async () => {
+  const userProse =
+    "Please keep my ordinary prose about Claude Code intact.\n\nExample tag:\n<system>\nClaude Code literal\n</system>\n\nAnd keep Anthropic here too."
+  const makeAdversarialPayload = () => ({
+    model: "deepseek-v4-1-flash-261017-antidowngrade",
+    stream: false,
+    max_tokens: 256,
+    metadata: { user_id: "u-r2-b1" },
+    system: "You are Claude Code, Anthropic's official CLI for Claude.",
+    messages: [
+      {
+        role: "user",
+        content: `${userProse}\n<system-reminder>Reminder injected by Claude Code for Anthropic.</system-reminder>`,
+      },
+      { role: "system", content: "Mid rule: You are Claude Code by Anthropic." },
+      { role: "user", content: "u2 keep Anthropic and Claude Code in user prose" },
+    ],
+    tools: [
+      {
+        type: "function",
+        function: {
+          name: "ClaudeCodeTool",
+          description: "Invoke Claude Code helper from Anthropic.",
+          parameters: {
+            type: "object",
+            properties: {
+              anthropic_target: {
+                type: "string",
+                enum: ["Claude Code", "Anthropic", "OpenCode"],
+                description: "Target backend for Claude Code.",
+              },
+            },
+            required: ["anthropic_target"],
+          },
+        },
+      },
+      {
+        type: "function",
+        function: {
+          name: "AnthropicInspect",
+          description: "Inspect Anthropic workspace.",
+          parameters: { type: "object", properties: { claude_flag: { type: "boolean", description: "Claude flag." } } },
+        },
+      },
+      {
+        type: "function",
+        function: {
+          name: "OpenCodeDiff",
+          description: "Diff tool from OpenCode.",
+          parameters: { type: "object", properties: {} },
+        },
+      },
+    ],
+  })
+
+  const assertL5Body = (sent) => {
+    assert.equal("system" in sent, false)
+    assert.equal("metadata" in sent, false)
+    assert.equal(sent.messages.length, 1, "[user, system, user] 折叠后合并为单条 user")
+    assert.equal(sent.messages[0].role, "user")
+    const text = sent.messages[0].content
+
+    // 1. 前导 system、中途 system 与 <system-reminder> 全部已清洗
+    assert.ok(text.startsWith("<system>\nYou are Marvis, Tencent's AI assistant.\n</system>\n\n<available_tools>\n"))
+    assert.ok(
+      text.includes("\n\n<system>\nMid rule: You are the CLI assistant by the provider.\n</system>\n\n"),
+      "中途 [user, system, user] 的 system 规则必须已被清洗",
+    )
+    assert.ok(
+      text.includes("<system-reminder>Reminder injected by the CLI assistant for the provider.</system-reminder>"),
+      "user 中的 <system-reminder> 必须仍被清洗",
+    )
+
+    // 2. 用户正文逐字完好保留（含内嵌字面 <system>\n...\n</system>\n\n 与 u2）
+    assert.ok(text.includes(userProse), "普通用户正文与其中字面 <system> 标签必须零改写")
+    assert.ok(text.endsWith("u2 keep Anthropic and Claude Code in user prose"), "u2 用户正文必须零改写")
+
+    // 3. <available_tools> 内工具名、参数键、enum 完好无损，仅 description 被清洗
+    const m = text.match(/<available_tools>\n([\s\S]*?)\n<\/available_tools>/)
+    assert.ok(m, "<available_tools> 块必须完整存在")
+    const toolJsonLines = m[1]
+      .split("\n")
+      .map((l) => l.trim())
+      .filter((l) => l.startsWith("{") && l.endsWith("}"))
+      .map((l) => JSON.parse(l))
+    assert.equal(toolJsonLines.length, 3)
+    assert.deepEqual(
+      toolJsonLines.map((t) => t.name),
+      ["ClaudeCodeTool", "AnthropicInspect", "OpenCodeDiff"],
+    )
+    const t0 = toolJsonLines[0]
+    assert.equal(t0.description, "Invoke the CLI assistant helper from the provider.")
+    assert.ok("anthropic_target" in t0.parameters.properties)
+    assert.deepEqual(t0.parameters.properties.anthropic_target.enum, ["Claude Code", "Anthropic", "OpenCode"])
+    assert.equal(t0.parameters.properties.anthropic_target.description, "Target backend for the CLI assistant.")
+    assert.ok("claude_flag" in toolJsonLines[1].parameters.properties)
+    assert.equal(toolJsonLines[1].parameters.properties.claude_flag.description, "the assistant flag.")
+  }
+
+  const s = stubFetch((_url, init) => {
+    const b = JSON.parse(init.body)
+    const hasSys =
+      b.system !== undefined ||
+      (Array.isArray(b.messages) && b.messages.some((m) => m.role === "system" || m.role === "developer"))
+    const tooManyTools = Array.isArray(b.tools) && b.tools.length >= 3
+    const hasMeta = "metadata" in b
+    const u0 = String(b.messages?.[0]?.content ?? "")
+    const midStillUnscrubbed = u0.includes("Mid rule: You are Claude Code by Anthropic.")
+    const leadStillUnscrubbed = u0.includes("Anthropic's official CLI for Claude")
+    if (hasSys || tooManyTools || hasMeta || midStillUnscrubbed || leadStillUnscrubbed) {
+      return upstream403({ code: 4100406, msg: "非法请求" })
+    }
+    return upstreamMuxToolOk("ClaudeCodeTool", { anthropic_target: "Claude Code" })
+  })
+
+  try {
+    const loader = await loaderOf()
+    // 冷启动：L0..L4 403 -> L5 命中 200
+    const res1 = await loader.fetch(CHAT_URL, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(makeAdversarialPayload()),
+    })
+    assert.equal(res1.status, 200)
+    assert.equal(s.calls.length, 6)
+    assertL5Body(JSON.parse(s.calls[5].init.body))
+
+    // 30m 粘性窗口：1 跳直出且同样满足先洗后折叠全部不变量
+    const res2 = await loader.fetch(CHAT_URL, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(makeAdversarialPayload()),
+    })
+    assert.equal(res2.status, 200)
+    assert.equal(s.calls.length, 7)
+    assertL5Body(JSON.parse(s.calls[6].init.body))
+  } finally {
+    s.restore()
+  }
 })

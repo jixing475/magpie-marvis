@@ -7,10 +7,24 @@
 //
 // 红线：绝不写入任何 token / openid / guid / uskey / 手机号 / 邮箱 / user_id 或任何会话正文。
 
-import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs"
+import { randomBytes } from "node:crypto"
+import {
+  chmodSync,
+  closeSync,
+  constants,
+  fchmodSync,
+  fsyncSync,
+  lstatSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  renameSync,
+  unlinkSync,
+  writeFileSync,
+} from "node:fs"
 import { homedir } from "node:os"
-import { dirname, join } from "node:path"
-import { OFFICIAL_TOP_KEYS } from "./request-sanitize.mjs"
+import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path"
+import { officialTopKeysFor } from "./request-sanitize.mjs"
 
 export const DEFAULT_EVIDENCE_FILENAME = "marvis-403-evidence.json"
 const MAX_EVIDENCE_HISTORY = 50
@@ -29,19 +43,26 @@ export function redactDiagnosticText(raw, maxChars = MAX_SNIPPET_CHARS) {
   let s = String(raw)
   if (!s) return ""
 
-  // 若上游错误体意外回显了折叠标签或对话块，先整段抹掉
-  s = s.replace(/<system>[\s\S]*?<\/system>/gi, "[REDACTED_PROMPT]")
-  s = s.replace(/<system-reminder>[\s\S]*?<\/system-reminder>/gi, "[REDACTED_PROMPT]")
-  s = s.replace(/<available_tools>[\s\S]*?<\/available_tools>/gi, "[REDACTED_TOOLS]")
+  // 若上游错误体意外回显了折叠标签或对话块，先整段抹掉。
+  // ⚠ 必须覆盖**未闭合**标签（截断到串尾），只匹配闭合对会让截断的错误消息把提示词原文带进证据文件。
+  //   先按 greedy 闭合对整块抹掉（块内若含嵌套字面 </system> 也不会漏尾巴），
+  //   再把残留的未闭合开标签截断到串尾。
+  s = s.replace(/<\s*system-reminder(?![\w-])[^>]*>[\s\S]*<\s*\/\s*system-reminder\s*>/gi, "[REDACTED_PROMPT]")
+  s = s.replace(/<\s*available_tools(?![\w-])[^>]*>[\s\S]*<\s*\/\s*available_tools\s*>/gi, "[REDACTED_TOOLS]")
+  s = s.replace(/<\s*system(?![\w-])[^>]*>[\s\S]*<\s*\/\s*system\s*>/gi, "[REDACTED_PROMPT]")
+  s = s.replace(/<\s*system-reminder(?![\w-])[\s\S]*$/i, "[REDACTED_PROMPT]")
+  s = s.replace(/<\s*available_tools(?![\w-])[\s\S]*$/i, "[REDACTED_TOOLS]")
+  s = s.replace(/<\s*system(?![\w-])[\s\S]*$/i, "[REDACTED_PROMPT]")
 
   // 显式凭据前缀与 Bearer / JWT
   s = s.replace(/\bBearer\s+[A-Za-z0-9._~+/-]+=*/gi, "Bearer [REDACTED_TOKEN]")
   s = s.replace(/\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}(?:\.[A-Za-z0-9_-]+)?/g, "[REDACTED_JWT]")
   s = s.replace(/\b(?:mv|sk|rk|pk|ak)_[A-Za-z0-9_-]{8,}\b/gi, "[REDACTED_TOKEN]")
+  s = s.replace(/\bsk-[A-Za-z0-9._-]+/gi, "[REDACTED_TOKEN]")
 
   // 敏感键值（JSON 或 query/header 形态）
   s = s.replace(
-    /("?(?:access_?token|refresh_?token|api_?key|authorization|ual-access-[a-z-]+|uskey|openid|originopenid|guid|qimei\d*|cookie|secret|password|user_id|session_id|account_uuid|device_id)"?\s*[:=]\s*)("[^"]*"|'[^']*'|[^\s,&}]+)/gi,
+    /(?<![A-Za-z0-9_-])("?(?:access_?token|refresh_?token|id_?token|api_?key|authorization|ual-access-[a-z-]+|uskey|openid|originopenid|guid|qimei\d*|cookie|secret|password|user_id|session_id|account_uuid|device_id|token|uin)"?\s*[:=]\s*)("[^"]*"|'[^']*'|[^\s,&}]+)/gi,
     '$1"[REDACTED]"',
   )
 
@@ -126,8 +147,9 @@ export function parseAndSanitizeUpstreamError(status, rawText) {
 /**
  * 提取请求体的纯结构画像（零正文、零用户标识）。
  * @param {unknown} json
+ * @param {string | Record<string, any>} [endpointOrOptions]
  */
-export function summarizeRequestShape(json) {
+export function summarizeRequestShape(json, endpointOrOptions) {
   if (!json || typeof json !== "object" || Array.isArray(json)) {
     return {
       topKeys: [],
@@ -143,7 +165,8 @@ export function summarizeRequestShape(json) {
   }
   const obj = /** @type {Record<string, any>} */ (json)
   const topKeys = Object.keys(obj).sort()
-  const unofficialTopKeys = topKeys.filter((k) => !OFFICIAL_TOP_KEYS.has(k))
+  const officialTopKeys = officialTopKeysFor(endpointOrOptions)
+  const unofficialTopKeys = topKeys.filter((k) => !officialTopKeys.has(k))
   const msgs = Array.isArray(obj.messages) ? obj.messages : Array.isArray(obj.input) ? obj.input : []
   const systemRoleIndices = []
   let seenNonSystem = false
@@ -171,6 +194,68 @@ export function summarizeRequestShape(json) {
   }
 }
 
+/** 证据路径里出现任意 `..` 路径段即拒绝（相对穿越与绝对穿越都不允许） */
+function hasTraversalSegment(p) {
+  return String(p)
+    .split(/[\\/]+/)
+    .some((seg) => seg === "..")
+}
+
+function isWithinDir(parent, child) {
+  const rel = relative(parent, child)
+  return rel !== "" && !rel.startsWith("..") && !isAbsolute(rel)
+}
+
+function lstatOptional(p) {
+  try {
+    return lstatSync(p)
+  } catch (err) {
+    if (err && err.code === "ENOENT") return null
+    throw err
+  }
+}
+
+/**
+ * 拒绝路径上我们可控范围内的符号链接：
+ *   · 目标文件本身存在且是符号链接 → 拒绝；
+ *   · 证据目录及其各级父组件是符号链接 → 拒绝（跳过根级系统符号链接如 macOS `/var`、`/tmp`）。
+ *
+ * @param {string} filePath
+ */
+function assertNoEvidenceSymlinks(filePath) {
+  const target = lstatOptional(filePath)
+  if (target && target.isSymbolicLink()) throw new Error("evidence target is a symlink")
+
+  const dir = dirname(filePath)
+  const resolvedDir = resolve(dir)
+  const parts = resolvedDir.split(sep).filter(Boolean)
+  let current = sep
+  for (let i = 0; i < parts.length; i += 1) {
+    current = join(current, parts[i])
+    const st = lstatOptional(current)
+    // 根级系统符号链接（如 macOS /var -> /private/var、/tmp -> /private/tmp）放行
+    if (st && st.isSymbolicLink() && i > 0) throw new Error("evidence parent component is a symlink")
+  }
+}
+
+/**
+ * 校验显式传入或环境变量指定的证据路径：
+ *   · 任何环境均拒绝含 `..` 穿越段的路径；
+ *   · 非测试运行态（`!process.env.NODE_TEST_CONTEXT`）下只允许严格位于 `~/.cache/magpie` 内的绝对路径，
+ *     拒绝相对路径与指向 `~/.cache/magpie` 之外的绝对路径。
+ *
+ * @param {string} raw
+ * @returns {string}
+ */
+function validateExplicitEvidencePath(raw) {
+  if (hasTraversalSegment(raw)) return ""
+  if (process.env.NODE_TEST_CONTEXT) return raw
+  if (!isAbsolute(raw)) return ""
+  const cacheDir = resolve(join(homedir(), ".cache", "magpie"))
+  const resolvedFile = resolve(raw)
+  return isWithinDir(cacheDir, resolvedFile) ? resolvedFile : ""
+}
+
 /**
  * 解析本地 403 证据文件路径：
  *   1. `options.forbiddenEvidencePath` / `options.evidencePath` 显式传入时优先（传 `false` / `null` 显式关闭）；
@@ -178,22 +263,38 @@ export function summarizeRequestShape(json) {
  *   3. `node --test` 运行期内未显式传路径则默认不落盘，避免离线单测污染本机 `~/.cache/magpie`；
  *   4. 真实运行态落入 `~/.cache/magpie/marvis-403-evidence.json`。
  *
+ * 任何显式/环境变量/默认路径包含 `..` 穿越段一律拒绝（返回 `""`）；非测试环境下所有显式、
+ * 环境变量及默认路径均须为绝对路径且严格位于 `~/.cache/magpie` 内。
+ *
  * @param {any} [options]
  * @returns {string}
  */
 export function resolveEvidencePath(options) {
   const explicit = options?.forbiddenEvidencePath ?? options?.evidencePath
   if (explicit === false || explicit === null) return ""
-  if (typeof explicit === "string" && explicit.trim()) return explicit.trim()
+  if (typeof explicit === "string" && explicit.trim()) {
+    return validateExplicitEvidencePath(explicit.trim())
+  }
   if (typeof process.env.MARVIS_403_EVIDENCE_PATH === "string" && process.env.MARVIS_403_EVIDENCE_PATH.trim()) {
-    return process.env.MARVIS_403_EVIDENCE_PATH.trim()
+    return validateExplicitEvidencePath(process.env.MARVIS_403_EVIDENCE_PATH.trim())
   }
   if (process.env.NODE_TEST_CONTEXT) return ""
-  return join(homedir(), ".cache", "magpie", DEFAULT_EVIDENCE_FILENAME)
+  const cacheDir = join(homedir(), ".cache", "magpie")
+  const candidate = join(cacheDir, DEFAULT_EVIDENCE_FILENAME)
+  if (hasTraversalSegment(candidate)) return ""
+  const resolvedDir = resolve(cacheDir)
+  const resolvedFile = resolve(candidate)
+  return isWithinDir(resolvedDir, resolvedFile) ? candidate : ""
 }
 
 /**
  * 将一次最终 403 的脱敏观测证据原子写入本地缓存文件（失败静默，绝不影响主请求返回）。
+ *
+ * 安全约束：
+ *   · 临时文件名带 `pid + 6 字节随机 hex`，用 `O_CREAT | O_EXCL | O_NOFOLLOW` 打开并 `fchmod(0600)`，
+ *     防止预置可预测路径符号链接覆写任意文件、并发 403 撞名；
+ *   · 自动创建的专用证据目录为 `0700`（仅在本次创建时 chmod，不改宿主已有的共享目录权限）；
+ *   · 目标 / 父路径符号链接与 `..` 穿越一律拒绝。
  *
  * @param {Record<string, any>} entry
  * @param {any} [options]
@@ -202,8 +303,25 @@ export function resolveEvidencePath(options) {
 export function recordForbiddenEvidence(entry, options) {
   const filePath = resolveEvidencePath(options)
   if (!filePath) return ""
+  let tmpPath = ""
+  let fd
+  let renamed = false
   try {
-    mkdirSync(dirname(filePath), { recursive: true })
+    if (hasTraversalSegment(filePath)) return ""
+    assertNoEvidenceSymlinks(filePath)
+
+    const dir = dirname(filePath)
+    const existingDir = lstatOptional(dir)
+    if (!existingDir) {
+      mkdirSync(dir, { recursive: true, mode: 0o700 })
+      try {
+        chmodSync(dir, 0o700)
+      } catch {
+        /* 某些文件系统不支持 chmod，不影响写入 */
+      }
+    }
+    assertNoEvidenceSymlinks(filePath)
+
     let history = []
     try {
       const prev = JSON.parse(readFileSync(filePath, "utf8"))
@@ -217,11 +335,42 @@ export function recordForbiddenEvidence(entry, options) {
       latest: entry,
       history: nextHistory,
     }
-    const tmpPath = `${filePath}.tmp.${process.pid}`
-    writeFileSync(tmpPath, `${JSON.stringify(payload, null, 2)}\n`, { mode: 0o600 })
+    tmpPath = `${filePath}.tmp.${process.pid}.${randomBytes(6).toString("hex")}`
+    const flags = constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | (constants.O_NOFOLLOW ?? 0)
+    fd = openSync(tmpPath, flags, 0o600)
+    try {
+      fchmodSync(fd, 0o600)
+      chmodSync(tmpPath, 0o600)
+    } catch {
+      /* 某些文件系统不支持 fchmod/chmod */
+    }
+    writeFileSync(fd, `${JSON.stringify(payload, null, 2)}\n`, "utf8")
+    try {
+      fsyncSync(fd)
+    } catch {
+      /* ignore */
+    }
+    closeSync(fd)
+    fd = undefined
     renameSync(tmpPath, filePath)
+    renamed = true
     return filePath
   } catch {
     return ""
+  } finally {
+    if (fd !== undefined) {
+      try {
+        closeSync(fd)
+      } catch {
+        /* ignore */
+      }
+    }
+    if (tmpPath && !renamed) {
+      try {
+        unlinkSync(tmpPath)
+      } catch {
+        /* ignore */
+      }
+    }
   }
 }
