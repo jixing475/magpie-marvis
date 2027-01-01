@@ -349,8 +349,8 @@ test("L5b 官方信封兜底：当上游同时拦截无首条 system、折叠 XM
     })
 
     assert.equal(res.status, 200)
-    // L0 -> L1 -> L2 -> L3 -> L4 -> L5 -> L5b = 7 次（在 DEFAULT_RETRY_BUDGET = 8 内完成自愈）
-    assert.equal(DEFAULT_RETRY_BUDGET, 8)
+    // L0 -> L1 -> L2 -> L3 -> L4 -> L5 -> L5b = 7 次（在 DEFAULT_RETRY_BUDGET = 9 内完成自愈）
+    assert.equal(DEFAULT_RETRY_BUDGET, 9)
     assert.equal(s.calls.length, 7)
 
     const l5bSent = JSON.parse(s.calls[6].init.body)
@@ -533,13 +533,13 @@ test("3 账号 failover 持续 403 时：总尝试封顶 7 次，且账号 2/3 �
     assert.equal(r1.status, 403)
     assert.equal(r2.status, 403)
     assert.equal(r3.status, 403)
-    assert.equal(s.calls.length, 8)
+    assert.equal(s.calls.length, 9)
 
     const saved = JSON.parse(readFileSync(evidencePath, "utf8"))
     assert.equal(saved.history.length, 1, "同一次 failover 短路应原地合并，不刷屏覆盖有效轨迹")
     assert.equal(saved.latest.requestedModel, "deepseek-v4-1-flash-261017-antidowngrade")
     assert.equal(saved.latest.model, "deepseek-v4-pro-external")
-    assert.equal(saved.latest.budget.used, 8)
+    assert.equal(saved.latest.budget.used, 9)
     assert.equal(saved.latest.budget.accountIndex, 3)
     assert.equal(saved.latest.budget.shortCircuitedAccounts, 2)
     assert.deepEqual(
@@ -553,10 +553,12 @@ test("3 账号 failover 持续 403 时：总尝试封顶 7 次，且账号 2/3 �
         "L5_scrub_identity",
         "L5b_marvis_envelope",
         "L5c_official_bridge",
+        "L5d_native_contract",
       ],
     )
     assert.deepEqual(saved.latest.outboundRequestShape.systemRoleIndices, [0])
-    assert.equal(saved.latest.outboundRequestShape.wrapperTags.neutralEnvelope, true)
+    assert.equal(saved.latest.outboundRequestShape.wrapperTags.neutralEnvelope, false)
+    assert.equal(saved.latest.outboundRequestShape.wrapperTags.nativeContractEnvelope, true)
     assert.equal(saved.latest.outboundRequestShape.toolCount, 0)
   } finally {
     s.restore()

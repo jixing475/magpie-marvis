@@ -135,7 +135,7 @@ test("L5c 自愈：上游要求逐字 OFFICIAL_SYSTEM_PREFIX 且拒绝非空 too
       body: JSON.stringify(makeClaudeLikePayload()),
     })
     assert.equal(res.status, 200)
-    assert.equal(DEFAULT_RETRY_BUDGET, 8)
+    assert.equal(DEFAULT_RETRY_BUDGET, 9)
     assert.equal(s.calls.length, 8, "L0..L5b 全拒后应在 L5c 第 8 跳命中 200")
 
     const sent = JSON.parse(s.calls[7].init.body)
@@ -306,7 +306,7 @@ test("official_bridge_fallback=false 可关闭 L5c；宿主 option() 对未声�
       body: JSON.stringify(makeClaudeLikePayload()),
     })
     assert.equal(res2.status, 403)
-    assert.equal(s.calls.length - before, 8, "未声明键返回 false 时 L5c 仍必须正常触发")
+    assert.equal(s.calls.length - before, 9, "未声明键返回 false 时 L5c/L5d 仍必须正常触发")
   } finally {
     s.restore()
   }

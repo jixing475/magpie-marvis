@@ -467,6 +467,7 @@ test("自定义 retryBudget=3 时，单次请求最多出网 3 次（L3/L4/L5 �
       "L5_scrub_identity",
       "L5b_marvis_envelope",
       "L5c_official_bridge",
+      "L5d_native_contract",
     ])
   } finally {
     s.restore()
@@ -513,7 +514,7 @@ test("403 观测落盘与强脱敏：记录上游 status/code/各级结果，且
     const saved = JSON.parse(rawSaved)
 
     // 结构与状态码完整性断言
-    assert.equal(saved.latest.pluginVersion, "0.3.9")
+    assert.equal(saved.latest.pluginVersion, "0.3.10")
     assert.equal(saved.latest.endpoint, "/v1/chat/completions")
     assert.equal(saved.latest.finalUpstream.status, 403)
     assert.equal(saved.latest.finalUpstream.upstreamCode, 4100406)
@@ -532,6 +533,7 @@ test("403 观测落盘与强脱敏：记录上游 status/code/各级结果，且
         "L5_scrub_identity",
         "L5b_marvis_envelope",
         "L5c_official_bridge",
+        "L5d_native_contract",
       ],
     )
 

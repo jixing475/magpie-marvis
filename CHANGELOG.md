@@ -3,6 +3,13 @@
 > 每个版本一节，**一条一行**，说用户能感知的变化。
 > 格式与规矩见 [UPDATING.md](./UPDATING.md)。
 
+## 0.3.10 — 2027-01-01
+
+**修（应对 2027-01-01 20:10+ 上游第 3 波 403/4100406 校验收紧：新增 `L5d_native_contract` 完整平台原生契约兜底、消除公开包装指纹并支持粘性窗口热升级）**
+
+- 二分证伪定位 2027-01-01 20:10–20:42（+08）起 `0.3.9` 在 `L5c_official_bridge` 下仍全量 `403 / 4100406`（「非法请求」）的根因：`09:48–19:53` 连续 726 次 `200`（含 16:12 与 20:12 字节级 SHA-256 完全相同的定时请求对，以及 20:29:02 仅 2 条消息、0 工具、无 `<system-reminder>`、无非官方出站顶层键的极简请求在 `L5c` 下同样 `403`），证实上游于 `19:53–20:10` 上线第 3 波 `/v1/chat/completions` 校验收紧，同时暴露出 `0.3.9` 四项缺口：① `OFFICIAL_SYSTEM_PREFIX` 仅截取 3,535 字符（缺失后半段规则、`<language_protocol>`、`<thinking_constraints>`、输入规范、平台专属段与 Main/Sub Agent 完整 `system.static` 约 23.1–24.4KB），且 macOS 下 `clientPlatform:"Mac"`、`X-Stainless-OS:"Windows"` 与 Windows 身份段三方自相矛盾；② `L5c` 全量携带已在公开仓库暴露的 `[System Instructions]` / `[Tool Definitions]` / `<tool_call>` / `[Tool Result: ...]` 包装标记且缺少原生 `<system-reminder><section ...>` + `<query>...</query>` 用户消息布局；③ `L5` 暂存反引号代码片段导致指令块内 `` `@anthropic-ai` `` / `` `us.anthropic.` `` / `` `claude-` ``、提醒块内 `Co-Authored-By: Claude... <noreply@anthropic.com>` / `<!-- armor:... -->` 及历史 `assistant.reasoning_content` 漏网；④ `officialBridgeUntil` 粘性窗口生效期间 `L0` 撞 `403` 时无更高兜底级可升，单次尝试即直接失败
+- 新增 `L5d_native_contract`（`native_contract_fallback`，`DEFAULT_RETRY_BUDGET` `8 → 9`，独立 30m `nativeContractUntil` 粘性窗口，且当 `officialBridgeUntil` 粘性请求遇 `403` 时同请求第 2 跳自动升级至 `L5d` 并清理旧窗口）：按运行平台选用完整官方 `system.static`（`OFFICIAL_SYSTEM_FULL_MACOS` 23,139 字符 / `OFFICIAL_SYSTEM_FULL_WINDOWS` 24,408 字符）并同步对齐 `llmHeaders` 的 `X-Stainless-OS` / `X-Stainless-Arch`；移除 `[System Instructions]` / `[Tool Definitions]` / `<tool_call>` 等公开包装标记，改用原生 `<system-reminder><section name="..." operation="update">` 与 `<query>...</query>` 消息布局及 ```` ```action_json ```` 代码块工具往返协议（JSON 字符串与跨 chunk ```` ```act ```` 前缀感知、`allowedToolNames` 白名单 fail-closed、0 工具或 `tool_choice:"none"` 不挂解析器）；新增 `scrubDirectiveText` 仅对指令/工具描述/提醒块深度去指纹并清理历史 `assistant.reasoning_content`，100% 保留全部 `system` 指令与全部工具 schema（严守禁 L6/L7 红线，不改用户普通正文、`CLAUDE.md` 与 `.claude/*`）；`forbidden-evidence.mjs` 补齐 `<section>` / `<query>` 回显强脱敏与 `nativeContractEnvelope` 形状观测
+
 ## 0.3.9 — 2027-01-01
 
 **修（应对 2027-01-01 上游双新规：`messages[0]` 官方桌面前缀 + 拒绝非空 `tools`，新增 `L5c_official_bridge` 与 round-2 安全/解析加固）**

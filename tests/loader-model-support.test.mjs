@@ -579,7 +579,7 @@ test("默认 blocked：403 后依次走换首行（L1）→ 折叠 system（L2�
     ]
     req.init.body = JSON.stringify(body)
     const res = await (await loaderOf()).fetch(req.url, req.init)
-    assert.equal(s.calls.length, 6, "原样一次、L1 首行兜底一次、L2 折叠 system 一次、L5 清洗折叠身份词一次、L5b 官方信封兜底一次、L5c 官方模板兜底一次")
+    assert.equal(s.calls.length, 7, "原样一次、L1 首行兜底一次、L2 折叠 system 一次、L5 清洗折叠身份词一次、L5b 官方信封兜底一次、L5c 官方模板兜底一次、L5d 原生契约兜底一次")
     const firstRetry = JSON.parse(s.calls[1].init.body)
     assert.equal(
       firstRetry.messages[0].content,
@@ -670,7 +670,7 @@ test("403 时首行已经是用户那句 → 跳过首行替换，直接走二�
     req.init.body = JSON.stringify(body)
     const res = await (await loaderOf()).fetch(req.url, req.init)
     assert.equal(res.status, 403)
-    assert.equal(s.calls.length, 3, "跳过重复的首行替换，执行 L2 折叠与 L5c 官方模板兜底")
+    assert.equal(s.calls.length, 4, "跳过重复的首行替换，执行 L2 折叠、L5c 官方模板与 L5d 原生契约兜底")
     const second = JSON.parse(s.calls[1].init.body)
     assert.equal(second.messages.some((m) => m.role === "system"), false)
     assert.ok(second.messages[0].content.startsWith(`<system>\n${sys}\n</system>\n\n`))
@@ -679,13 +679,13 @@ test("403 时首行已经是用户那句 → 跳过首行替换，直接走二�
   }
 })
 
-test("403 时请求无 system / developer / instructions → 仅走 L5c 官方模板补全重试（打两次）", async () => {
+test("403 时请求无 system / developer / instructions → 仅走 L5c/L5d 官方模板与原生契约重试（打三次）", async () => {
   const s = stubFetch(() => upstreamError(403, { code: 403, msg: "非法请求", type: "permission_error" }))
   try {
     const req = requestFor("deepseek-v4-1-flash-261017")
     const res = await (await loaderOf()).fetch(req.url, req.init)
     assert.equal(res.status, 403)
-    assert.equal(s.calls.length, 2, "2027-01-01 上游要求官方 system 模板，无 system 时仍走 L5c 兜底一次")
+    assert.equal(s.calls.length, 3, "2027-01-01 上游要求官方 system 模板/原生契约，无 system 时仍走 L5c 与 L5d 兜底")
   } finally {
     s.restore()
   }

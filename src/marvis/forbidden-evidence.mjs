@@ -50,9 +50,13 @@ export function redactDiagnosticText(raw, maxChars = MAX_SNIPPET_CHARS) {
   s = s.replace(/<\s*system-reminder(?![\w-])[^>]*>[\s\S]*<\s*\/\s*system-reminder\s*>/gi, "[REDACTED_PROMPT]")
   s = s.replace(/<\s*available_tools(?![\w-])[^>]*>[\s\S]*<\s*\/\s*available_tools\s*>/gi, "[REDACTED_TOOLS]")
   s = s.replace(/<\s*system(?![\w-])[^>]*>[\s\S]*<\s*\/\s*system\s*>/gi, "[REDACTED_PROMPT]")
+  s = s.replace(/<\s*section(?![\w-])[^>]*>[\s\S]*<\s*\/\s*section\s*>/gi, "[REDACTED_PROMPT]")
+  s = s.replace(/<\s*query(?![\w-])[^>]*>[\s\S]*<\s*\/\s*query\s*>/gi, "[REDACTED_PROMPT]")
   s = s.replace(/<\s*system-reminder(?![\w-])[\s\S]*$/i, "[REDACTED_PROMPT]")
   s = s.replace(/<\s*available_tools(?![\w-])[\s\S]*$/i, "[REDACTED_TOOLS]")
   s = s.replace(/<\s*system(?![\w-])[\s\S]*$/i, "[REDACTED_PROMPT]")
+  s = s.replace(/<\s*section(?![\w-])[\s\S]*$/i, "[REDACTED_PROMPT]")
+  s = s.replace(/<\s*query(?![\w-])[\s\S]*$/i, "[REDACTED_PROMPT]")
   s = s.replace(/\[System Instructions\][\s\S]*\[\/System Instructions\]/gi, "[REDACTED_PROMPT]")
   s = s.replace(/\[Context Note\][\s\S]*\[\/Context Note\]/gi, "[REDACTED_PROMPT]")
   s = s.replace(/\[Tool Definitions\][\s\S]*\[\/Tool Definitions\]/gi, "[REDACTED_TOOLS]")
@@ -173,6 +177,7 @@ export function summarizeRequestShape(json, endpointOrOptions) {
         systemReminderXml: false,
         availableToolsXml: false,
         neutralEnvelope: false,
+        nativeContractEnvelope: false,
       },
     }
   }
@@ -189,6 +194,7 @@ export function summarizeRequestShape(json, endpointOrOptions) {
   let systemReminderXml = false
   let availableToolsXml = false
   let neutralEnvelope = false
+  let nativeContractEnvelope = false
 
   const scanTextTags = (s) => {
     if (typeof s !== "string" || !s) return
@@ -201,6 +207,9 @@ export function summarizeRequestShape(json, endpointOrOptions) {
       s.includes("[Tool Definitions]")
     ) {
       neutralEnvelope = true
+    }
+    if (s.includes('<section name="') || s.includes("<query>")) {
+      nativeContractEnvelope = true
     }
   }
 
@@ -244,6 +253,7 @@ export function summarizeRequestShape(json, endpointOrOptions) {
       systemReminderXml,
       availableToolsXml,
       neutralEnvelope,
+      nativeContractEnvelope,
     },
   }
 }

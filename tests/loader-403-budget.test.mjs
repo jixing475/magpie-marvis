@@ -398,11 +398,11 @@ test("B4: 3 跳 403 载荷账号 1 耗尽适用级别后，账号 2 直接短路
 
     const r1 = await l1.fetch(CHAT_URL, post(CHAT_URL, rawBody).init)
     assert.equal(r1.status, 403)
-    assert.equal(s.calls.length, 5, "L0 + L1 + L2 + L5b + L5c 即耗尽所有适用内容过滤级别")
+    assert.equal(s.calls.length, 6, "L0 + L1 + L2 + L5b + L5c + L5d 即耗尽所有适用内容过滤级别")
 
     const r2 = await l2.fetch(CHAT_URL, post(CHAT_URL, rawBody).init)
     assert.equal(r2.status, 403)
-    assert.equal(s.calls.length, 5, "账号 2 必须 0 出网短路，不得把 5 跳重放到 10 跳")
+    assert.equal(s.calls.length, 6, "账号 2 必须 0 出网短路，不得把 6 跳重放到 12 跳")
 
     const saved = JSON.parse(readFileSync(evidencePath, "utf8"))
     assert.equal(saved.history.length, 1, "短路账号不得重复写入/覆盖证据历史")
@@ -499,10 +499,10 @@ test("B4: 每次尝试续期 caller 预算桶 TTL —— 慢速多跳后下一�
     assert.equal(r1.status, 401)
     assert.equal(s.calls.length, 2, "账号 1：L0 403 后 L1 收到 401 立即中止")
 
-    // 此时已过 21s > 15s；若 TTL 未随尝试续期，账号 2 会新开预算桶并拿到 8 跳
+    // 此时已过 21s > 15s；若 TTL 未随尝试续期，账号 2 会新开预算桶并拿到 9 跳
     const r2 = await l2.fetch(CHAT_URL, post(CHAT_URL, rawBody).init)
     assert.equal(r2.status, 403)
-    assert.equal(s.calls.length, 8, "账号 2 必须复用同一预算桶：已有 2 次内容过滤尝试，最多再打 6 次（总 8，而非 2+8=10）")
+    assert.equal(s.calls.length, 9, "账号 2 必须复用同一预算桶：已有 2 次内容过滤尝试，最多再打 7 次（总 9，而非 2+9=11）")
   } finally {
     Date.now = realNow
     s.restore()
@@ -549,7 +549,7 @@ test("P2-2: 数组形态 system content 已改写首行时 L1 跳过，不白打
     const req = post(CHAT_URL, body)
     const res = await loader.fetch(req.url, req.init)
     assert.equal(res.status, 403)
-    assert.equal(s.calls.length, 4, "应跳过 L1（首行已是兜底句），仅 L0 + L2 折叠 + L5b 官方信封 + L5c 官方模板共 4 次")
+    assert.equal(s.calls.length, 5, "应跳过 L1（首行已是兜底句），仅 L0 + L2 折叠 + L5b 官方信封 + L5c 官方模板 + L5d 原生契约共 5 次")
     const saved = JSON.parse(readFileSync(evidencePath, "utf8"))
     const l1 = saved.latest.attempts.find((a) => a.level === "L1_first_line")
     assert.equal(l1?.skipped, true)

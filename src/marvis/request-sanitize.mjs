@@ -623,6 +623,200 @@ export function scrubIdentityText(text, fallbackFirstLine = DEFAULT_FALLBACK_FIR
 }
 
 /**
+ * 仅对框架指令块（`system` / `developer` / `instructions`、工具及参数 `description`、
+ * `<system-reminder>` 提醒块）执行深度身份词与中间件锚点清洗：
+ *   · 绝不用于普通用户对话正文或用户代码块；
+ *   · 仍然保护 CLI 参数（`--agent claude`）、真实磁盘路径（`~/.claude/...`、`/path/...`）、
+ *     `CLAUDE.md`、`.claude/*` 与带上下文标签的模型组 ID；
+ *   · 不再盲目豁免指令块内用反引号/围栏包裹的厂商名、SDK 包名或模型代号
+ *     （如 `` `anthropic` ``、`` `@anthropic-ai` ``、`` `claude-` ``、`` `us.anthropic.` ``），
+ *     并一并清洗指令块内的第三方 `Co-Authored-By` 模板、`noreply@anthropic.com` 与 `<!-- armor:... -->` 锚点。
+ *
+ * @param {string} text
+ * @param {string} [fallbackFirstLine]
+ * @returns {string}
+ */
+export function scrubDirectiveText(text, fallbackFirstLine = DEFAULT_FALLBACK_FIRST_LINE) {
+  if (typeof text !== "string" || !text) return text
+  const safeFirstLine =
+    typeof fallbackFirstLine === "string" && fallbackFirstLine.trim()
+      ? fallbackFirstLine.trim()
+      : DEFAULT_FALLBACK_FIRST_LINE
+
+  /** @type {string[]} */
+  const preserved = []
+  const stash = (match) => {
+    const token = `__MARVIS_DKEEP_${preserved.length}__`
+    preserved.push(match)
+    return token
+  }
+
+  let next = text
+  // 1. 剥离中间件 HTML 锚点与非官方包装标签
+  next = next.replace(/<!--\s*(?:armor|anchor):[^>]*-->\n?/gi, "")
+  next = next.replace(/<\/?per-turn anchor>\n?/gi, "")
+  next = next.replace(/<\/?untrusted_tool_output>\n?/gi, "")
+
+  // 2. 替换指令块内的第三方 Co-Authored-By 模板，保护非第三方 Co-Authored-By
+  next = next.replace(
+    /Co-Authored-By:[^\n]*(?:Claude|Anthropic|OpenCode|Cursor|Codex|Antigravity|Windsurf)[^\n]*/gi,
+    "Co-Authored-By: AI Assistant <noreply@example.com>",
+  )
+  next = next.replace(/Co-Authored-By:[^\n]*/gi, stash)
+
+  // 3. 保护 CLI 参数、真实路径、CLAUDE.md、.claude/* 配置目录名与模型组 ID（不豁免任意反引号厂商词）
+  next = next.replace(
+    /(?<![A-Za-z0-9_-])--[A-Za-z][A-Za-z0-9-]*(?:(?:[ \t]*=[ \t]*|[ \t]+)(?:"[^"]*"|'[^']*'|[^\s,;，；。)）`]+))?/g,
+    stash,
+  )
+  next = next.replace(
+    /(?:^|(?<=[\s"'`([{:：=，；,;]))(?:~\/|\.\.?\/|\/[A-Za-z0-9._-]+(?:\/[A-Za-z0-9._-]+)+)[A-Za-z0-9._\-/~]*/g,
+    stash,
+  )
+  next = next.replace(
+    /(?:^|(?<=[\s"'`([</{:：=，；,;]))\.(?:claude|cursor|codex|opencode)(?:\/[A-Za-z0-9._\-~]+)*\b/gi,
+    stash,
+  )
+  next = next.replace(
+    /(?<![A-Za-z0-9_./:-])[A-Za-z][A-Za-z0-9_.-]*\/[A-Za-z0-9._-]+(?:\[[A-Za-z0-9._-]+\])/g,
+    stash,
+  )
+  next = next.replace(/\bCLAUDE\.md\b/g, stash)
+  next = next.replace(/\bopencode\.jsonc?\b/gi, stash)
+
+  // 4. 移除计费头、渠道模板句、第三方邮箱与身份指纹（含反引号内的 `@anthropic-ai`、`us.anthropic.`、`claude-` 前缀）
+  next = next.replace(/(?:^|\n)x-anthropic-billing-header:[^\n]*(?=\n|$)/gi, "")
+  next = next.replace(/Main branch \(you will usually use this for PRs\)/gi, "Default target branch")
+  next = next.replace(
+    /Codex CLI is an open source project led by OpenAI\.?/gi,
+    "The environment is configured for software engineering tasks.",
+  )
+  next = next.replace(
+    /Web GUI whose URL the runtime context names\.\s*When the user refers/gi,
+    "Web interface in the runtime context. When the user refers",
+  )
+  next = next.replace(/Tokens prefixed with @/g, "References prefixed with @")
+  next = next.replace(/\bcode:\s*4100406\b/gi, "code: 403")
+  next = next.replace(/\bnoreply@anthropic\.com\b/gi, "noreply@example.com")
+
+  next = next.replace(/You are Claude Code,\s*Anthropic['’]s official CLI for Claude\.?/gi, safeFirstLine)
+  next = next.replace(/You are a Claude agent,\s*built on Anthropic['’]s Claude Agent SDK[^.\n]*\.?/gi, safeFirstLine)
+  next = next.replace(/You are an AI (?:agent|assistant) powered by DeepSeek Harness\.?/gi, safeFirstLine)
+  next = next.replace(/由\s*DeepSeek\s+Harness\s*驱动[^\n。！？]*[。！？]?/gi, safeFirstLine)
+  next = next.replace(/You are (?:OpenCode|Codex|Cursor|Antigravity|Windsurf|Cline|ZCode)\b[^.\n]*\.?/gi, safeFirstLine)
+
+  next = next.replace(/https?:\/\/github\.com\/anthropics\/claude-code[^\s)"'>`\\]*/gi, "the issue tracker")
+  next = next.replace(
+    /https?:\/\/(?:(?:www|docs|console|support|api|code)\.)?(?:anthropic\.com|claude\.com|claude\.ai)(?:\/[^\s)"'>`\\]*)?/gi,
+    "the official documentation",
+  )
+  next = next.replace(
+    /(?<![A-Za-z0-9_/-])(?:(?:www|docs|console|support|api|code)\.)?(?:anthropic\.com|claude\.com|claude\.ai)(?:\/[^\s)"'>`\\]*)?/gi,
+    "the official documentation",
+  )
+  next = next.replace(/@anthropic-ai(?:\/[A-Za-z0-9._-]+)?/gi, "the provider SDK")
+  next = next.replace(/\b(?:us|eu|apac|global)\.anthropic\.[A-Za-z0-9._-]*/gi, "the configured model")
+  next = next.replace(/\banthropic-[A-Za-z0-9_-]*/gi, "provider-config")
+  next = next.replace(/\bclaude-code(?:-[A-Za-z0-9_]+)*/gi, "cli-assistant")
+  next = next.replace(/\bclaude-(?:api|3p|sdk|agent(?:-[A-Za-z0-9_]+)*)\b/gi, "assistant-api")
+  next = next.replace(/\bclaude-(?:opus|sonnet|haiku|fable)(?:-[A-Za-z0-9._]+)*/gi, "assistant-model")
+  next = next.replace(/\bclaude-[345](?:-[A-Za-z0-9._]+)+\b/gi, "assistant-model")
+  next = next.replace(/\bclaude-(?=[`"' ),;:\n]|$)/gi, "assistant-")
+
+  next = next.replace(/\bClaude\s+Agent\s+SDK\b/gi, "the Agent SDK")
+  next = next.replace(/\bClaude\s+Code\b/gi, "the CLI assistant")
+  next = next.replace(/\bClaude\s+Desktop\b/gi, "the desktop assistant")
+  next = next.replace(/\bDeepSeek\s+Harness\b/gi, "the agent harness")
+  next = next.replace(/\bCursor\s+(?:IDE|Agent|Editor)\b/gi, "the editor assistant")
+  next = next.replace(/\bOpenAI['’]s\s+Codex\b/gi, "the coding assistant")
+  next = next.replace(/\bGoogle\s+Antigravity\b/gi, "the coding assistant")
+  next = next.replace(/\bRoo\s+Code\b/gi, "the coding assistant")
+
+  next = next.replace(/(?<![A-Za-z0-9_])\bAnthropic['’]s\b(?![A-Za-z0-9_])/gi, "the provider's")
+  next = next.replace(/(?<![A-Za-z0-9_])\bAnthropic\b(?!\.[A-Za-z0-9])(?![A-Za-z0-9_])/gi, "the provider")
+  next = next.replace(/(?<![A-Za-z0-9_])\bOpenCode\b(?!\.[A-Za-z0-9])(?![A-Za-z0-9_])/gi, "the coding assistant")
+  next = next.replace(/(?<![A-Za-z0-9_])\bAntigravity\b(?!\.[A-Za-z0-9])(?![A-Za-z0-9_])/gi, "the coding assistant")
+  next = next.replace(/(?<![A-Za-z0-9_])\bWindsurf\b(?!\.[A-Za-z0-9])(?![A-Za-z0-9_])/gi, "the editor assistant")
+  next = next.replace(/(?<![A-Za-z0-9_])\bZCode\b(?!\.[A-Za-z0-9])(?![A-Za-z0-9_])/gi, "the coding assistant")
+  next = next.replace(/(?<![A-Za-z0-9_])\bClaude\b(?!\.[A-Za-z0-9])(?![A-Za-z0-9_])/gi, "the assistant")
+
+  for (let i = preserved.length - 1; i >= 0; i -= 1) {
+    next = next.replaceAll(`__MARVIS_DKEEP_${i}__`, () => preserved[i])
+  }
+  return next
+}
+
+/**
+ * 递归对 JSON Schema 描述字段应用自定义文本清洗函数，不改动属性键名、`type`、`required` 或 `enum`。
+ * @param {any} schema
+ * @param {string} fallbackFirstLine
+ * @param {(text: string, fallbackFirstLine?: string) => string} [scrubFn]
+ * @returns {{ schema: any, changed: boolean }}
+ */
+export function scrubSchemaDescriptionsWith(schema, fallbackFirstLine, scrubFn = scrubIdentityText) {
+  if (!schema || typeof schema !== "object") return { schema, changed: false }
+  if (Array.isArray(schema)) {
+    let changed = false
+    const next = schema.map((item) => {
+      const r = scrubSchemaDescriptionsWith(item, fallbackFirstLine, scrubFn)
+      if (r.changed) changed = true
+      return r.schema
+    })
+    return changed ? { schema: next, changed: true } : { schema, changed: false }
+  }
+
+  let changed = false
+  /** @type {Record<string, any>} */
+  const out = { ...schema }
+
+  if (typeof out.description === "string" && out.description) {
+    const scrubbed = scrubFn(out.description, fallbackFirstLine)
+    if (scrubbed !== out.description) {
+      out.description = scrubbed
+      changed = true
+    }
+  }
+
+  for (const mapKey of ["properties", "$defs", "definitions", "dependentSchemas"]) {
+    const mapObj = out[mapKey]
+    if (!mapObj || typeof mapObj !== "object" || Array.isArray(mapObj)) continue
+    let mapChanged = false
+    /** @type {Record<string, any>} */
+    const nextMap = {}
+    for (const [propName, subSchema] of Object.entries(mapObj)) {
+      const r = scrubSchemaDescriptionsWith(subSchema, fallbackFirstLine, scrubFn)
+      nextMap[propName] = r.schema
+      if (r.changed) mapChanged = true
+    }
+    if (mapChanged) {
+      out[mapKey] = nextMap
+      changed = true
+    }
+  }
+
+  for (const subKey of ["items", "additionalProperties", "not", "if", "then", "else", "contains", "propertyNames"]) {
+    const sub = out[subKey]
+    if (!sub || typeof sub !== "object") continue
+    const r = scrubSchemaDescriptionsWith(sub, fallbackFirstLine, scrubFn)
+    if (r.changed) {
+      out[subKey] = r.schema
+      changed = true
+    }
+  }
+
+  for (const arrKey of ["anyOf", "oneOf", "allOf", "prefixItems"]) {
+    if (!Array.isArray(out[arrKey])) continue
+    const r = scrubSchemaDescriptionsWith(out[arrKey], fallbackFirstLine, scrubFn)
+    if (r.changed) {
+      out[arrKey] = r.schema
+      changed = true
+    }
+  }
+
+  return changed ? { schema: out, changed: true } : { schema, changed: false }
+}
+
+/**
  * 递归清洗 JSON Schema 中的 `description` 文本，绝不改动属性键名、`type`、`required` 或 `enum`。
  * @param {any} schema
  * @param {string} fallbackFirstLine
@@ -803,7 +997,7 @@ function findLeadingSystemClose(text, limit = text.length, toolsBoundaryTokens =
  * @param {string[]} [toolsBoundaryTokens]
  * @returns {{ text: string, count: number }}
  */
-function replaceBalancedSystemBlocks(text, replacer, toolsBoundaryTokens = []) {
+export function replaceBalancedSystemBlocks(text, replacer, toolsBoundaryTokens = []) {
   let out = ""
   let cursor = 0
   let count = 0

@@ -17,14 +17,39 @@
 //     <tool_call>{...}</tool_call> 还原为标准 OpenAI tool_calls 与 finish_reason:"tool_calls"。
 
 import { randomUUID } from "node:crypto"
-import { OFFICIAL_SYSTEM_PREFIX } from "./official-system.mjs"
-import { endpointPathOf, mergeAdjacentUserTurns } from "./request-sanitize.mjs"
+import { OFFICIAL_SYSTEM_PREFIX, officialSystemPromptFor } from "./official-system.mjs"
+import {
+  endpointPathOf,
+  mergeAdjacentUserTurns,
+  replaceBalancedSystemBlocks,
+  scrubDirectiveText,
+  scrubSchemaDescriptionsWith,
+} from "./request-sanitize.mjs"
 
 const OPEN_TAG = "<tool_call>"
 const CLOSE_TAG = "</tool_call>"
 const OPEN_TAG_LOWER = OPEN_TAG
 const CLOSE_TAG_LOWER = CLOSE_TAG
+const NATIVE_FENCE_OPEN = "```action_json"
+const NATIVE_FENCE_CLOSE = "```"
 const MAX_PENDING_TAG_CHARS = 512 * 1024
+
+const XML_DELIMITERS = Object.freeze([
+  Object.freeze({ open: OPEN_TAG, openLower: OPEN_TAG_LOWER, closeLower: CLOSE_TAG_LOWER, closeLen: CLOSE_TAG.length }),
+])
+const NATIVE_DELIMITERS = Object.freeze([
+  Object.freeze({
+    open: NATIVE_FENCE_OPEN,
+    openLower: NATIVE_FENCE_OPEN,
+    closeLower: NATIVE_FENCE_CLOSE,
+    closeLen: NATIVE_FENCE_CLOSE.length,
+  }),
+  Object.freeze({ open: OPEN_TAG, openLower: OPEN_TAG_LOWER, closeLower: CLOSE_TAG_LOWER, closeLen: CLOSE_TAG.length }),
+])
+
+function delimitersForFormat(format) {
+  return format === "native" ? NATIVE_DELIMITERS : XML_DELIMITERS
+}
 
 function textOf(content) {
   if (typeof content === "string") return content
@@ -438,29 +463,594 @@ export function withOfficialBridge(json, options = {}) {
   return { json: out, changed: true, bridgedTools, allowedToolNames }
 }
 
+function stripNativeWrapperNoise(text) {
+  if (typeof text !== "string" || !text) return text
+  let next = text.replace(/<!--\s*(?:armor|anchor):[^>]*-->\n?/gi, "")
+  next = next.replace(/<\/?per-turn anchor>\n?/gi, "")
+  next = next.replace(/<\/?untrusted_tool_output>\n?/gi, "")
+  return next
+}
+
+function nativeToolChoiceNoteOf(toolChoice, allowedToolNames) {
+  if (toolChoice == null || toolChoice === "auto") return ""
+  if (toolChoice === "none") return "本轮禁止调用任何能力，直接正常回答。"
+  if (toolChoice === "required") return "本轮必须至少调用一项已声明能力。"
+  if (typeof toolChoice === "object") {
+    const forced =
+      toolChoice?.function?.name ?? (toolChoice?.type === "tool" ? toolChoice?.name : toolChoice?.name)
+    if (typeof forced === "string" && forced.trim() && allowedToolNames.has(forced.trim())) {
+      return `本轮必须调用 \`${forced.trim()}\`。`
+    }
+    if (toolChoice?.type === "any") return "本轮必须至少调用一项已声明能力。"
+  }
+  return ""
+}
+
+function scrubNativeToolDef(def, fallbackFirstLine) {
+  const description = def.description ? scrubDirectiveText(def.description, fallbackFirstLine) : ""
+  const pRes =
+    def.parameters && typeof def.parameters === "object"
+      ? scrubSchemaDescriptionsWith(def.parameters, fallbackFirstLine, scrubDirectiveText)
+      : { schema: def.parameters }
+  return {
+    name: def.name,
+    description,
+    parameters: pRes.schema,
+  }
+}
+
+function buildNativeCapabilitySection(defs, toolChoice, fallbackFirstLine) {
+  const allowed = new Set(defs.map((d) => d.name))
+  const scrubbedDefs = defs.map((d) => scrubNativeToolDef(d, fallbackFirstLine))
+  const lines = scrubbedDefs.map((d) => JSON.stringify(d))
+  const choiceNote = nativeToolChoiceNoteOf(toolChoice, allowed)
+  const parts = [
+    '<section name="capability_catalog" operation="update">',
+    "以下是当前完整的能力目录及使用指引：",
+    lines.join("\n"),
+    "需要调用上述能力时，请输出一个或多个如下代码块（块内仅放单个合法 JSON 对象，无参数传 {}，仅允许调用上述已声明的精确名称）：",
+    NATIVE_FENCE_OPEN,
+    '{"name":"<exact_name>","arguments":{}}',
+    NATIVE_FENCE_CLOSE,
+  ]
+  if (choiceNote) parts.push(choiceNote)
+  parts.push("</section>")
+  return { sectionXml: parts.join("\n"), allowedToolNames: allowed }
+}
+
+function flattenNativeToolHistoryMessages(messages) {
+  const callNames = new Map()
+  let changed = false
+  const out = []
+
+  for (const raw of messages) {
+    if (!raw || typeof raw !== "object") continue
+    if (raw.role === "assistant" && (Array.isArray(raw.tool_calls) || raw.function_call)) {
+      const blocks = []
+      if (Array.isArray(raw.tool_calls)) {
+        for (const tc of raw.tool_calls) {
+          const fn = tc?.function && typeof tc.function === "object" ? tc.function : tc
+          const name = typeof fn?.name === "string" ? fn.name.trim() : ""
+          if (!name) continue
+          const args = parseJsonObjectSafe(fn.arguments)
+          if (typeof tc?.id === "string" && tc.id) callNames.set(tc.id, name)
+          blocks.push(`${NATIVE_FENCE_OPEN}\n${JSON.stringify({ name, arguments: args })}\n${NATIVE_FENCE_CLOSE}`)
+        }
+      }
+      if (raw.function_call && typeof raw.function_call === "object") {
+        const name = typeof raw.function_call.name === "string" ? raw.function_call.name.trim() : ""
+        if (name) {
+          const args = parseJsonObjectSafe(raw.function_call.arguments)
+          blocks.push(`${NATIVE_FENCE_OPEN}\n${JSON.stringify({ name, arguments: args })}\n${NATIVE_FENCE_CLOSE}`)
+        }
+      }
+      const text = stripNativeWrapperNoise(textOf(raw.content))
+      const combined = [text, blocks.join("\n")].filter((s) => s.length > 0).join("\n")
+      out.push({ role: "assistant", content: combined || "" })
+      changed = true
+      continue
+    }
+    if (raw.role === "tool" || raw.role === "function") {
+      const name = callNames.get(raw.tool_call_id) || (typeof raw.name === "string" ? raw.name.trim() : "")
+      const header = name ? `执行结果（${name}）：` : "执行结果："
+      const text = stripNativeWrapperNoise(textOf(raw.content))
+      const body = text ? `${header}\n${text}` : header
+      out.push({
+        role: "user",
+        content: `<system-reminder>\n<section name="environment_runtime" operation="update">\n${body}\n</section>\n</system-reminder>`,
+      })
+      changed = true
+      continue
+    }
+    out.push(raw)
+  }
+
+  return { messages: out, changed }
+}
+
+function normalizeNativeUserText(rawText, fallbackFirstLine) {
+  if (typeof rawText !== "string" || !rawText) return { text: rawText, changed: false }
+  /** @type {string[]} */
+  const stashed = []
+  const putStash = (val) => {
+    const token = `__MARVIS_NATIVE_BLK_${stashed.length}__`
+    stashed.push(val)
+    return token
+  }
+
+  let next = rawText
+
+  // 1. 转换已折叠的 `<available_tools>` 或 `[Tool Definitions]` 为原生 capability_catalog 段
+  const convertCatalogInner = (inner) => {
+    const scrubbedLines = inner.split("\n").map((line) => {
+      const trimmed = line.trim()
+      if (!trimmed.startsWith("{") || !trimmed.endsWith("}")) return scrubDirectiveText(line, fallbackFirstLine)
+      try {
+        const parsed = JSON.parse(trimmed)
+        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed) || typeof parsed.name !== "string") {
+          return scrubDirectiveText(line, fallbackFirstLine)
+        }
+        return JSON.stringify(scrubNativeToolDef(parsed, fallbackFirstLine))
+      } catch {
+        return scrubDirectiveText(line, fallbackFirstLine)
+      }
+    })
+    return putStash(
+      `<system-reminder>\n<section name="capability_catalog" operation="update">\n${scrubbedLines.join("\n")}\n</section>\n</system-reminder>`,
+    )
+  }
+  next = next.replace(/<available_tools>\n([\s\S]*?)\n<\/available_tools>/g, (_f, inner) => convertCatalogInner(inner))
+  next = next.replace(/\[Tool Definitions\]\n([\s\S]*?)\n\[\/Tool Definitions\]/g, (_f, inner) =>
+    convertCatalogInner(inner),
+  )
+
+  // 2. 转换前导/尾部插件 `<system>`（含 withCleanShell 就地追加在尾部的 `\n\n<system>\n...\n</system>`）
+  //    或 `[System Instructions]` 为原生 conversation_project 段（嵌套深度平衡，不碰用户行内字面 `<system>...</system>`）
+  next = next.replace(/\[System Instructions\]\n([\s\S]*?)\n\[\/System Instructions\]/g, (_f, inner) => {
+    const cleaned = scrubDirectiveText(inner, fallbackFirstLine).trim()
+    if (!cleaned) return putStash("")
+    return putStash(
+      `<system-reminder>\n<section name="conversation_project" operation="update">\n${cleaned}\n</section>\n</system-reminder>`,
+    )
+  })
+  const balancedSys = replaceBalancedSystemBlocks(
+    next,
+    (inner) => {
+      const cleaned = scrubDirectiveText(inner, fallbackFirstLine).trim()
+      if (!cleaned) return putStash("")
+      return putStash(
+        `<system-reminder>\n<section name="conversation_project" operation="update">\n${cleaned}\n</section>\n</system-reminder>`,
+      )
+    },
+    stashed.map((_v, idx) => `__MARVIS_NATIVE_BLK_${idx}__`),
+  )
+  if (balancedSys.count > 0) {
+    next = balancedSys.text
+  }
+
+  // 3. 清洗 `<system-reminder>` 与 `[Context Note]` 内部第三方指令指纹，保留外层原生 `<system-reminder>` 标签
+  next = next.replace(/\[Context Note\]\n([\s\S]*?)\n\[\/Context Note\]/g, (_f, inner) => {
+    const cleaned = scrubDirectiveText(inner, fallbackFirstLine).trim()
+    return putStash(cleaned ? `<system-reminder>\n${cleaned}\n</system-reminder>` : "")
+  })
+  next = next.replace(/<system-reminder>([\s\S]*?)<\/system-reminder>/g, (_f, inner) => {
+    const cleaned = scrubDirectiveText(inner, fallbackFirstLine).trim()
+    return putStash(cleaned ? `<system-reminder>\n${cleaned}\n</system-reminder>` : "")
+  })
+
+  // 4. 仅剥离中间件注释锚点，绝不清洗用户在提醒块外的普通对话正文或用户代码块
+  next = stripNativeWrapperNoise(next)
+
+  for (let i = stashed.length - 1; i >= 0; i -= 1) {
+    next = next.replaceAll(`__MARVIS_NATIVE_BLK_${i}__`, () => stashed[i])
+  }
+  next = next.replace(/^\n+/, "").replace(/\n{3,}/g, "\n\n")
+  return { text: next, changed: next !== rawText }
+}
+
+function wrapNativeUserQueryString(text) {
+  if (typeof text !== "string" || !text.trim()) return text
+  if (/<query>[\s\S]*<\/query>/i.test(text)) return text
+  const reminders = []
+  let rest = text
+  const leadingMatch = rest.match(/^(?:\s*<system-reminder>[\s\S]*?<\/system-reminder>\s*)+/)
+  if (leadingMatch) {
+    reminders.push(leadingMatch[0].trim())
+    rest = rest.slice(leadingMatch[0].length)
+  }
+  const trailingMatch = rest.match(/(?:\s*<system-reminder>[\s\S]*?<\/system-reminder>\s*)+$/)
+  if (trailingMatch) {
+    reminders.push(trailingMatch[0].trim())
+    rest = rest.slice(0, rest.length - trailingMatch[0].length)
+  }
+  const trimmedRest = rest.trim()
+  if (reminders.length > 0) {
+    const head = reminders.join("\n\n")
+    if (!trimmedRest) return head
+    return `${head}\n\n<query>\n${trimmedRest}\n</query>`
+  }
+  return `<query>\n${trimmedRest}\n</query>`
+}
+
+function prependReminderSectionsToUserContent(content, sectionsXml) {
+  if (!sectionsXml) return content
+  const reminderBlock = `<system-reminder>\n${sectionsXml}\n</system-reminder>`
+  return prependTextToContent(content, reminderBlock)
+}
+
+function wrapNativeQueryOnUserContent(content) {
+  if (typeof content === "string") {
+    return wrapNativeUserQueryString(content)
+  }
+  if (!Array.isArray(content)) return content
+  // 多模态数组：在最后一个纯文本块（或合并后的文本块）上包裹 <query>，保留 image_url 等非文本块不动
+  const lastTextIdx = (() => {
+    for (let i = content.length - 1; i >= 0; i -= 1) {
+      const b = content[i]
+      if (b && typeof b === "object" && b.type === "text" && typeof b.text === "string" && b.text.trim()) {
+        if (!/^\s*<system-reminder>[\s\S]*<\/system-reminder>\s*$/.test(b.text)) return i
+      }
+    }
+    return -1
+  })()
+  if (lastTextIdx < 0) return content
+  const target = content[lastTextIdx]
+  const wrapped = wrapNativeUserQueryString(target.text)
+  if (wrapped === target.text) return content
+  const copy = [...content]
+  copy[lastTextIdx] = { ...target, text: wrapped }
+  return copy
+}
+
+function stripKnownOfficialPrefix(sysText, fullPrompt) {
+  let s = sysText.trim()
+  if (fullPrompt && s.startsWith(fullPrompt)) {
+    s = s.slice(fullPrompt.length).trim()
+  } else if (s.startsWith(OFFICIAL_SYSTEM_PREFIX)) {
+    s = s.slice(OFFICIAL_SYSTEM_PREFIX.length).trim()
+  }
+  return s
+}
+
 /**
- * 在 `<tool_call>` 之后定位配对的 JSON 对象与 `</tool_call>`（JSON 字符串与花括号深度感知）。
- *   · 忽略 JSON 字符串字面量内部的 `</tool_call>` 与 `<tool_call>`（Probe 3B）；
- *   · 若外层不是合法 JSON 起始（或括号外出现嵌套 `<tool_call>`），返回 `nested` 让调用方从内层重试（Probe 3A）。
+ * 构建 L5d 原生桌面契约请求体（应对 2027-01-01 20:10+ 上游第 3 波 4100406 校验收紧）：
+ *   1. `messages[0]`（`role:"system"`）使用与当前客户端平台一致的完整官方 `system.static` 提示词
+ *      （macOS 约 23.1KB / Windows 约 24.4KB，不再截断于 3,535 字符，也不在 macOS 下混入 Windows 身份段）；
+ *   2. 彻底移除已在公开仓库暴露的 `[System Instructions]` / `[Tool Definitions]` / `[Context Note]` /
+ *      `<tool_call>` / `[Tool Result: ...]` 包装指纹，改用 Marvis 原生 `<system-reminder><section name="..." operation="update">`
+ *      与 `<query>...</query>` 消息布局，以及非 XML 的 ```` ```action_json ```` 代码块工具往返协议；
+ *   3. 对指令块（`system` / 工具描述 / `<system-reminder>`）执行 `scrubDirectiveText` 深度清洗（消除反引号包裹的
+ *      `` `@anthropic-ai` `` / `` `us.anthropic.` `` / `` `claude-` ``、指令内第三方 `Co-Authored-By`、`noreply@anthropic.com`
+ *      与 `<!-- armor:... -->` 锚点），并剥离历史 `assistant` 消息上的跨渠道 `reasoning_content` 扩展键；
+ *   4. 严守禁区：100% 保留调用方全部系统指令（禁止 L6 丢 system）与 100% 全部工具 schema（禁止 L7 压缩/删减工具），
+ *      且绝不改写用户在提醒块外的普通对话正文、代码块、`CLAUDE.md` 与 `.claude/*` 路径。
  *
- * @param {string} str        从 `<tool_call>` 结束位置开始的子串
+ * @param {any} json
+ * @param {{ endpointPath?: string, officialPrompt?: string, platform?: string, clientPlatform?: string, preserveSystemRole?: boolean, fallbackFirstLine?: string }} [options]
+ * @returns {{ json: any, changed: boolean, bridgedTools: boolean, allowedToolNames: Set<string>, bridgeFormat: "native" }}
+ */
+export function withNativeContract(json, options = {}) {
+  if (!json || typeof json !== "object" || Array.isArray(json)) {
+    return { json, changed: false, bridgedTools: false, allowedToolNames: new Set(), bridgeFormat: "native" }
+  }
+  const fullPrompt =
+    typeof options.officialPrompt === "string" && options.officialPrompt.trim()
+      ? options.officialPrompt
+      : officialSystemPromptFor(options)
+  const preserveSystemRole = options.preserveSystemRole === true
+  const fallbackFirstLine = options.fallbackFirstLine
+  const endpointPath = endpointPathOf(options)
+  const isMessagesEndpoint = /\/messages\/?$/.test(endpointPath)
+  const isResponsesEndpoint = /\/responses\/?$/.test(endpointPath)
+  const canBridgeTools = !isMessagesEndpoint && !isResponsesEndpoint
+
+  const out = { ...json }
+  let changed = false
+  let bridgedTools = false
+  /** @type {Set<string>} */
+  let allowedToolNames = new Set()
+
+  // 1. 提取全部声明工具（100% 保留，零删减）
+  const defs = []
+  if (canBridgeTools) {
+    if (Array.isArray(out.tools) && out.tools.length > 0) {
+      for (const tool of out.tools) {
+        const def = toolDefinitionOf(tool)
+        if (def) defs.push(def)
+      }
+    }
+    if (Array.isArray(out.functions) && out.functions.length > 0) {
+      for (const fn of out.functions) {
+        const def = toolDefinitionOf(fn)
+        if (def && !defs.some((d) => d.name === def.name)) defs.push(def)
+      }
+    }
+  }
+
+  const originalToolChoice = out.tool_choice ?? out.function_call
+  if (canBridgeTools) {
+    const hasAnyToolField =
+      "tools" in out ||
+      "tool_choice" in out ||
+      "parallel_tool_calls" in out ||
+      "functions" in out ||
+      "function_call" in out
+    if (hasAnyToolField) {
+      delete out.tools
+      delete out.tool_choice
+      delete out.parallel_tool_calls
+      delete out.functions
+      delete out.function_call
+      changed = true
+    }
+  }
+
+  const allowToolBridging = canBridgeTools && defs.length > 0 && originalToolChoice !== "none"
+  const capabilityBlock = allowToolBridging
+    ? buildNativeCapabilitySection(defs, originalToolChoice, fallbackFirstLine)
+    : null
+  if (capabilityBlock) {
+    bridgedTools = true
+    allowedToolNames = capabilityBlock.allowedToolNames
+  }
+
+  // 2. 收集并深度清洗全部 system / developer / instructions 指令（100% 保留业务语义）
+  const collectedSystem = []
+  if (typeof out.system !== "undefined") {
+    const sysText = textOf(out.system).trim()
+    if (sysText) {
+      const stripped = stripKnownOfficialPrefix(sysText, fullPrompt)
+      const cleaned = scrubDirectiveText(stripped, fallbackFirstLine).trim()
+      if (cleaned) collectedSystem.push(cleaned)
+    }
+    if (!isMessagesEndpoint) {
+      delete out.system
+      changed = true
+    }
+  }
+  if (typeof out.instructions === "string") {
+    const instText = out.instructions.trim()
+    if (instText) {
+      const stripped = stripKnownOfficialPrefix(instText, fullPrompt)
+      const cleaned = scrubDirectiveText(stripped, fallbackFirstLine).trim()
+      if (cleaned) collectedSystem.push(cleaned)
+    }
+    if (!isResponsesEndpoint) {
+      delete out.instructions
+      changed = true
+    }
+  }
+
+  if (Array.isArray(out.messages)) {
+    const nextMsgs = []
+    for (const raw of out.messages) {
+      if (!raw || typeof raw !== "object") continue
+      let msg = raw
+      const flat = flattenPureTextContent(msg.content)
+      if (flat !== msg.content) {
+        msg = { ...msg, content: flat }
+        changed = true
+      }
+      if (msg.role === "system" || msg.role === "developer") {
+        const t = textOf(msg.content).trim()
+        if (t) {
+          const stripped = stripKnownOfficialPrefix(t, fullPrompt)
+          const cleaned = scrubDirectiveText(stripped, fallbackFirstLine).trim()
+          if (cleaned) collectedSystem.push(cleaned)
+        }
+        if (isMessagesEndpoint || isResponsesEndpoint) changed = true
+        continue
+      }
+      nextMsgs.push(msg)
+    }
+
+    const hasToolHistory =
+      canBridgeTools &&
+      nextMsgs.some(
+        (m) =>
+          m.role === "tool" ||
+          m.role === "function" ||
+          (m.role === "assistant" && (Array.isArray(m.tool_calls) || m.function_call)),
+      )
+    let processedMsgs = nextMsgs
+    if (bridgedTools || hasToolHistory) {
+      const flatRes = flattenNativeToolHistoryMessages(nextMsgs)
+      processedMsgs = flatRes.messages
+      if (flatRes.changed) changed = true
+    }
+
+    // 清洗历史消息上的跨协议残留字段与 user 内置提醒块指纹
+    processedMsgs = processedMsgs.map((msg) => {
+      if (!msg || typeof msg !== "object") return msg
+      if (msg.role === "assistant" && canBridgeTools) {
+        const hasExtraKeys = Object.keys(msg).some((k) => k !== "role" && k !== "content" && k !== "name")
+        const rawContent = typeof msg.content === "string" ? msg.content : msg.content == null ? "" : msg.content
+        const cleanContent = typeof rawContent === "string" ? stripNativeWrapperNoise(rawContent) : rawContent
+        if (!hasExtraKeys && cleanContent === msg.content) return msg
+        changed = true
+        const nextAssistant = { role: "assistant", content: cleanContent }
+        if (typeof msg.name === "string" && msg.name) nextAssistant.name = msg.name
+        return nextAssistant
+      }
+      if (msg.role === "user") {
+        let current = msg
+        if (canBridgeTools) {
+          const hasExtraKeys = Object.keys(current).some((k) => k !== "role" && k !== "content" && k !== "name")
+          if (hasExtraKeys) {
+            const nextUser = { role: "user", content: current.content }
+            if (typeof current.name === "string" && current.name) nextUser.name = current.name
+            current = nextUser
+            changed = true
+          }
+        }
+        if (typeof current.content === "string") {
+          const norm = normalizeNativeUserText(current.content, fallbackFirstLine)
+          if (norm.changed) {
+            current = { ...current, content: norm.text }
+            changed = true
+          }
+        } else if (Array.isArray(current.content)) {
+          let blkChanged = false
+          const nextBlocks = current.content.map((blk) => {
+            if (!blk || typeof blk !== "object" || blk.type !== "text" || typeof blk.text !== "string") return blk
+            const norm = normalizeNativeUserText(blk.text, fallbackFirstLine)
+            if (!norm.changed) return blk
+            blkChanged = true
+            return { ...blk, text: norm.text }
+          })
+          if (blkChanged) {
+            current = { ...current, content: nextBlocks }
+            changed = true
+          }
+        }
+        return current
+      }
+      return msg
+    })
+
+    const merged = mergeAdjacentUserTurns(processedMsgs, "text")
+    processedMsgs = merged.list
+    if (merged.changed) changed = true
+
+    const sections = []
+    if (!preserveSystemRole && collectedSystem.length > 0) {
+      sections.push(
+        `<section name="conversation_project" operation="update">\n${collectedSystem.join("\n\n")}\n</section>`,
+      )
+    }
+    if (capabilityBlock) {
+      sections.push(capabilityBlock.sectionXml)
+    }
+    if (sections.length > 0) {
+      const sectionsXml = sections.join("\n")
+      const firstUserIdx = processedMsgs.findIndex((m) => m && m.role === "user")
+      if (firstUserIdx >= 0) {
+        processedMsgs = [...processedMsgs]
+        processedMsgs[firstUserIdx] = {
+          ...processedMsgs[firstUserIdx],
+          content: prependReminderSectionsToUserContent(processedMsgs[firstUserIdx].content, sectionsXml),
+        }
+      } else {
+        processedMsgs = [{ role: "user", content: `<system-reminder>\n${sectionsXml}\n</system-reminder>` }, ...processedMsgs]
+      }
+      changed = true
+    }
+
+    // 按 Marvis §6 输入规范为每条 user 消息的非提醒正文包裹 <query>...</query>
+    processedMsgs = processedMsgs.map((msg) => {
+      if (!msg || typeof msg !== "object" || msg.role !== "user") return msg
+      const wrapped = wrapNativeQueryOnUserContent(msg.content)
+      if (wrapped === msg.content) return msg
+      changed = true
+      return { ...msg, content: wrapped }
+    })
+
+    const targetSystem =
+      preserveSystemRole && collectedSystem.length > 0
+        ? `${fullPrompt}\n\n${collectedSystem.join("\n\n")}`
+        : fullPrompt
+    if (isMessagesEndpoint) {
+      if (out.system !== targetSystem) {
+        out.system = targetSystem
+        changed = true
+      }
+    } else {
+      const origFirst = json.messages?.[0]
+      const alreadySame =
+        origFirst &&
+        origFirst.role === "system" &&
+        origFirst.content === targetSystem &&
+        json.messages.slice(1).every((m) => m?.role !== "system" && m?.role !== "developer")
+      if (!alreadySame) changed = true
+      processedMsgs = [{ role: "system", content: targetSystem }, ...processedMsgs]
+    }
+
+    out.messages = processedMsgs
+  } else if (isResponsesEndpoint) {
+    const targetInst =
+      collectedSystem.length > 0 ? `${fullPrompt}\n\n${collectedSystem.join("\n\n")}` : fullPrompt
+    if (out.instructions !== targetInst) {
+      out.instructions = targetInst
+      changed = true
+    }
+  } else if (isMessagesEndpoint) {
+    const targetSystem =
+      collectedSystem.length > 0 ? `${fullPrompt}\n\n${collectedSystem.join("\n\n")}` : fullPrompt
+    if (out.system !== targetSystem) {
+      out.system = targetSystem
+      changed = true
+    }
+  } else {
+    return { json, changed: false, bridgedTools: false, allowedToolNames: new Set(), bridgeFormat: "native" }
+  }
+
+  if (!changed) {
+    return { json, changed: false, bridgedTools: false, allowedToolNames: new Set(), bridgeFormat: "native" }
+  }
+  return { json: out, changed: true, bridgedTools, allowedToolNames, bridgeFormat: "native" }
+}
+
+function findEarliestOpenDelimiter(str, fromIdx, delimiters) {
+  const lower = str.toLowerCase()
+  let best = null
+  for (const d of delimiters) {
+    const idx = lower.indexOf(d.openLower, fromIdx)
+    if (idx >= 0 && (best === null || idx < best.idx)) {
+      best = { idx, delimiter: d }
+    }
+  }
+  return best
+}
+
+/**
+ * 在开标签（`<tool_call>` 或 ```` ```action_json ````）之后定位配对的 JSON 对象与闭标签（JSON 字符串与花括号深度感知）。
+ *   · 忽略 JSON 字符串字面量内部的 `</tool_call>`、`<tool_call>` 与 ```` ``` ````（Probe 3B）；
+ *   · 若外层不是合法 JSON 起始（或括号外出现嵌套开标签），返回 `nested` 让调用方从内层重试（Probe 3A）。
+ *
+ * @param {string} str        从开标签结束位置开始的子串
  * @param {boolean} isFinal   是否已到文本/流末尾
+ * @param {{ open: string, openLower: string, closeLower: string, closeLen: number }} activeDelim
+ * @param {ReadonlyArray<{ open: string, openLower: string, closeLower: string, closeLen: number }>} delimiters
  * @returns {{ kind: "complete", jsonText: string, endIdx: number } | { kind: "nested", nextOpenIdx: number } | { kind: "literal", endIdx: number } | { kind: "incomplete" }}
  */
-function findToolCallEnd(str, isFinal) {
+function findToolCallEnd(str, isFinal, activeDelim = XML_DELIMITERS[0], delimiters = XML_DELIMITERS) {
   let i = 0
   while (i < str.length && /\s/.test(str[i])) i += 1
   if (i >= str.length) return { kind: "incomplete" }
 
+  const closeLower = activeDelim.closeLower
+  const closeLen = activeDelim.closeLen
+
+  const findNextClose = (lowerStr, fromPos = 0) => {
+    let pos = fromPos
+    while (pos < lowerStr.length) {
+      const idx = lowerStr.indexOf(closeLower, pos)
+      if (idx < 0) return -1
+      // 防止在 native 模式下把新的 ```action_json 开标签（或其跨 chunk 未收齐前缀）误当成 ``` 闭标签
+      if (closeLower === NATIVE_FENCE_CLOSE) {
+        if (lowerStr.startsWith(NATIVE_FENCE_OPEN, idx)) {
+          pos = idx + NATIVE_FENCE_OPEN.length
+          continue
+        }
+        if (!isFinal && NATIVE_FENCE_OPEN.startsWith(lowerStr.slice(idx))) {
+          return -1
+        }
+      }
+      return idx
+    }
+    return -1
+  }
+
   const fallbackNonJson = () => {
     const lower = str.toLowerCase()
-    const nextOpen = lower.indexOf(OPEN_TAG_LOWER)
-    const nextClose = lower.indexOf(CLOSE_TAG_LOWER)
+    const nextOpenMatch = findEarliestOpenDelimiter(str, 0, delimiters)
+    const nextOpen = nextOpenMatch ? nextOpenMatch.idx : -1
+    const nextClose = findNextClose(lower, 0)
     if (nextOpen >= 0 && (nextClose < 0 || nextOpen < nextClose)) {
       return { kind: "nested", nextOpenIdx: nextOpen }
     }
     if (nextClose >= 0) {
-      return { kind: "literal", endIdx: nextClose + CLOSE_TAG.length }
+      return { kind: "literal", endIdx: nextClose + closeLen }
     }
     return isFinal ? { kind: "literal", endIdx: str.length } : { kind: "incomplete" }
   }
@@ -492,8 +1082,10 @@ function findToolCallEnd(str, isFinal) {
       j += 1
       continue
     }
-    if (ch === "<" && str.slice(j, j + OPEN_TAG.length).toLowerCase() === OPEN_TAG_LOWER) {
-      return { kind: "nested", nextOpenIdx: j }
+    for (const d of delimiters) {
+      if (str[j]?.toLowerCase() === d.openLower[0] && str.slice(j, j + d.openLower.length).toLowerCase() === d.openLower) {
+        return { kind: "nested", nextOpenIdx: j }
+      }
     }
     if (ch === "{") {
       depth += 1
@@ -510,10 +1102,21 @@ function findToolCallEnd(str, isFinal) {
         if (k >= str.length) return isFinal ? { kind: "literal", endIdx: str.length } : { kind: "incomplete" }
         const tail = str.slice(k)
         const tailLower = tail.toLowerCase()
-        if (tailLower.startsWith(CLOSE_TAG_LOWER)) {
-          return { kind: "complete", jsonText, endIdx: k + CLOSE_TAG.length }
+        if (
+          !isFinal &&
+          closeLower === NATIVE_FENCE_CLOSE &&
+          tailLower.length < NATIVE_FENCE_OPEN.length &&
+          NATIVE_FENCE_OPEN.startsWith(tailLower)
+        ) {
+          return { kind: "incomplete" }
         }
-        if (!isFinal && CLOSE_TAG_LOWER.startsWith(tailLower)) {
+        if (
+          tailLower.startsWith(closeLower) &&
+          !(closeLower === NATIVE_FENCE_CLOSE && tailLower.startsWith(NATIVE_FENCE_OPEN))
+        ) {
+          return { kind: "complete", jsonText, endIdx: k + closeLen }
+        }
+        if (!isFinal && closeLower.startsWith(tailLower)) {
           return { kind: "incomplete" }
         }
         return fallbackNonJson()
@@ -525,40 +1128,43 @@ function findToolCallEnd(str, isFinal) {
 
   if (isFinal) {
     const lower = str.toLowerCase()
-    const nextOpen = lower.indexOf(OPEN_TAG_LOWER, jsonStart)
-    if (nextOpen >= 0) return { kind: "nested", nextOpenIdx: nextOpen }
-    const nextClose = lower.indexOf(CLOSE_TAG_LOWER, jsonStart)
-    if (nextClose >= 0) return { kind: "literal", endIdx: nextClose + CLOSE_TAG.length }
+    const nextOpenMatch = findEarliestOpenDelimiter(str, jsonStart, delimiters)
+    if (nextOpenMatch) return { kind: "nested", nextOpenIdx: nextOpenMatch.idx }
+    const nextClose = findNextClose(lower, jsonStart)
+    if (nextClose >= 0) return { kind: "literal", endIdx: nextClose + closeLen }
     return { kind: "literal", endIdx: str.length }
   }
   return { kind: "incomplete" }
 }
 
 /**
- * 从非流式文本中解析并剥离所有合法的 `<tool_call>{...}</tool_call>` 块。
+ * 从非流式文本中解析并剥离所有合法的桥接工具调用块（`<tool_call>{...}</tool_call>` 或 ```` ```action_json {...} ``` ````）。
  * 无效 JSON 或不在 allowedToolNames 白名单内的块保留原文本，绝不丢数据。
  *
  * @param {string} text
  * @param {Set<string>} [allowedToolNames]
+ * @param {{ format?: "xml" | "native" }} [options]
  * @returns {{ content: string, toolCalls: Array<{ id: string, type: "function", function: { name: string, arguments: string } }> }}
  */
-export function extractBridgedToolCalls(text, allowedToolNames) {
+export function extractBridgedToolCalls(text, allowedToolNames, options = {}) {
   if (typeof text !== "string" || !text) return { content: text ?? "", toolCalls: [] }
+  const delimiters = delimitersForFormat(options.format)
   const toolCalls = []
   let out = ""
   let cursor = 0
 
   while (cursor < text.length) {
-    const lower = text.toLowerCase()
-    const openIdx = lower.indexOf(OPEN_TAG_LOWER, cursor)
-    if (openIdx < 0) {
+    const openMatch = findEarliestOpenDelimiter(text, cursor, delimiters)
+    if (!openMatch) {
       out += text.slice(cursor)
       break
     }
+    const openIdx = openMatch.idx
+    const activeDelim = openMatch.delimiter
     out += text.slice(cursor, openIdx)
-    const afterOpen = openIdx + OPEN_TAG.length
+    const afterOpen = openIdx + activeDelim.open.length
     const rest = text.slice(afterOpen)
-    const match = findToolCallEnd(rest, true)
+    const match = findToolCallEnd(rest, true, activeDelim, delimiters)
     if (match.kind === "nested") {
       out += text.slice(openIdx, afterOpen + match.nextOpenIdx)
       cursor = afterOpen + match.nextOpenIdx
@@ -587,7 +1193,7 @@ export function extractBridgedToolCalls(text, allowedToolNames) {
   return { content: toolCalls.length > 0 ? out.trim() : text, toolCalls }
 }
 
-function rewriteJsonResponse(rawText, allowedToolNames) {
+function rewriteJsonResponse(rawText, allowedToolNames, options = {}) {
   let json
   try {
     json = JSON.parse(rawText)
@@ -595,12 +1201,14 @@ function rewriteJsonResponse(rawText, allowedToolNames) {
     return rawText
   }
   if (!json || typeof json !== "object" || !Array.isArray(json.choices)) return rawText
+  const isNative = options.format === "native"
   let touched = false
   const nextChoices = json.choices.map((choice) => {
     if (!choice || typeof choice !== "object") return choice
     const msg = choice.message
-    if (!msg || typeof msg.content !== "string" || !msg.content.includes("<")) return choice
-    const { content, toolCalls } = extractBridgedToolCalls(msg.content, allowedToolNames)
+    if (!msg || typeof msg.content !== "string") return choice
+    if (!msg.content.includes("<") && !(isNative && msg.content.includes("```"))) return choice
+    const { content, toolCalls } = extractBridgedToolCalls(msg.content, allowedToolNames, options)
     if (toolCalls.length === 0) return choice
     touched = true
     return {
@@ -628,15 +1236,17 @@ function trailingTagPrefixLength(str, tagLower) {
 }
 
 /**
- * 构建流式 SSE `<tool_call>` 解析转换流：
- *   · 普通文本零延迟透传（仅当末尾匹配 `<tool_call>` 前缀时暂存最多 10 字符）；
- *   · 遇到完整 `<tool_call>{...}</tool_call>` 且工具名合法时，改发标准 OpenAI `delta.tool_calls`
+ * 构建流式 SSE 桥接工具调用（`<tool_call>` 或 ```` ```action_json ````）解析转换流：
+ *   · 普通文本零延迟透传（仅当末尾匹配开标签前缀时暂存最短前缀字符）；
+ *   · 遇到完整桥接调用块且工具名位于 `allowedToolNames` 白名单时，改发标准 OpenAI `delta.tool_calls`
  *     分片并在结束时把 `finish_reason: "stop"` 改为 `"tool_calls"`；
  *   · 非流式 JSON 或未闭合/非法块原样安全透出。
  *
  * @param {Set<string>} [allowedToolNames]
+ * @param {{ format?: "xml" | "native" }} [options]
  */
-export function createBridgeUnwrapStream(allowedToolNames) {
+export function createBridgeUnwrapStream(allowedToolNames, options = {}) {
+  const delimiters = delimitersForFormat(options.format)
   const decoder = new TextDecoder()
   const encoder = new TextEncoder()
 
@@ -649,13 +1259,13 @@ export function createBridgeUnwrapStream(allowedToolNames) {
   /** @type {any} */
   let pendingUsage = undefined
   let emittedUsage = false
-  /** @type {Map<number, { buf: string, inTag: boolean, toolIndex: number, emittedToolCall: boolean, emittedRole: boolean }>} */
+  /** @type {Map<number, { buf: string, activeDelim: null | { open: string, openLower: string, closeLower: string, closeLen: number }, toolIndex: number, emittedToolCall: boolean, emittedRole: boolean }>} */
   const choiceStates = new Map()
 
   const stateOf = (idx) => {
     let st = choiceStates.get(idx)
     if (!st) {
-      st = { buf: "", inTag: false, toolIndex: 0, emittedToolCall: false, emittedRole: false }
+      st = { buf: "", activeDelim: null, toolIndex: 0, emittedToolCall: false, emittedRole: false }
       choiceStates.set(idx, st)
     }
     return st
@@ -705,13 +1315,13 @@ export function createBridgeUnwrapStream(allowedToolNames) {
   const drainChoiceBuffer = (controller, cIdx, env, flushAll = false) => {
     const st = stateOf(cIdx)
     while (st.buf.length > 0) {
-      if (!st.inTag) {
-        const lower = st.buf.toLowerCase()
-        const openIdx = lower.indexOf(OPEN_TAG_LOWER)
-        if (openIdx >= 0) {
+      if (!st.activeDelim) {
+        const openMatch = findEarliestOpenDelimiter(st.buf, 0, delimiters)
+        if (openMatch) {
+          const { idx: openIdx, delimiter } = openMatch
           if (openIdx > 0) emitTextDelta(controller, cIdx, st.buf.slice(0, openIdx), env)
-          st.buf = st.buf.slice(openIdx + OPEN_TAG.length)
-          st.inTag = true
+          st.buf = st.buf.slice(openIdx + delimiter.open.length)
+          st.activeDelim = delimiter
           continue
         }
         if (flushAll) {
@@ -719,7 +1329,11 @@ export function createBridgeUnwrapStream(allowedToolNames) {
           st.buf = ""
           return
         }
-        const hold = trailingTagPrefixLength(st.buf, OPEN_TAG_LOWER)
+        let hold = 0
+        for (const d of delimiters) {
+          const h = trailingTagPrefixLength(st.buf, d.openLower)
+          if (h > hold) hold = h
+        }
         const emitLen = st.buf.length - hold
         if (emitLen > 0) {
           emitTextDelta(controller, cIdx, st.buf.slice(0, emitLen), env)
@@ -727,19 +1341,20 @@ export function createBridgeUnwrapStream(allowedToolNames) {
         }
         return
       }
+      const activeDelim = st.activeDelim
       const isFinal = flushAll || st.buf.length > MAX_PENDING_TAG_CHARS
-      const match = findToolCallEnd(st.buf, isFinal)
+      const match = findToolCallEnd(st.buf, isFinal, activeDelim, delimiters)
       if (match.kind === "incomplete") return
       if (match.kind === "nested") {
-        emitTextDelta(controller, cIdx, `${OPEN_TAG}${st.buf.slice(0, match.nextOpenIdx)}`, env)
+        emitTextDelta(controller, cIdx, `${activeDelim.open}${st.buf.slice(0, match.nextOpenIdx)}`, env)
         st.buf = st.buf.slice(match.nextOpenIdx)
-        st.inTag = false
+        st.activeDelim = null
         continue
       }
       if (match.kind === "complete") {
-        const rawSpan = `${OPEN_TAG}${st.buf.slice(0, match.endIdx)}`
+        const rawSpan = `${activeDelim.open}${st.buf.slice(0, match.endIdx)}`
         st.buf = st.buf.slice(match.endIdx)
-        st.inTag = false
+        st.activeDelim = null
         const parsed = parseToolCallInner(match.jsonText, allowedToolNames)
         if (parsed) {
           emitToolCallDelta(controller, cIdx, parsed, env)
@@ -748,9 +1363,9 @@ export function createBridgeUnwrapStream(allowedToolNames) {
         }
         continue
       }
-      emitTextDelta(controller, cIdx, `${OPEN_TAG}${st.buf.slice(0, match.endIdx)}`, env)
+      emitTextDelta(controller, cIdx, `${activeDelim.open}${st.buf.slice(0, match.endIdx)}`, env)
       st.buf = st.buf.slice(match.endIdx)
-      st.inTag = false
+      st.activeDelim = null
     }
   }
 
@@ -909,7 +1524,7 @@ export function createBridgeUnwrapStream(allowedToolNames) {
         return
       }
       if (rawBuffer.length > 0) {
-        emitRaw(controller, rewriteJsonResponse(rawBuffer, allowedToolNames))
+        emitRaw(controller, rewriteJsonResponse(rawBuffer, allowedToolNames, options))
         rawBuffer = ""
       }
     },
@@ -917,18 +1532,19 @@ export function createBridgeUnwrapStream(allowedToolNames) {
 }
 
 /**
- * 透明还原 L5c 文本桥接响应中的 `<tool_call>` 调用（同时支持 SSE 流式与非流式 JSON）。
+ * 透明还原 L5c / L5d 文本桥接响应中的工具调用（支持 `<tool_call>` 与 ```` ```action_json ````，同时兼容 SSE 流式与非流式 JSON）。
  *
  * @param {Response} response
  * @param {Set<string>} [allowedToolNames]
+ * @param {{ format?: "xml" | "native" }} [options]
  * @returns {Response}
  */
-export function unwrapBridgedResponse(response, allowedToolNames) {
+export function unwrapBridgedResponse(response, allowedToolNames, options = {}) {
   if (!response || !response.body) return response
   const headers = new Headers(response.headers)
   headers.delete("content-length")
   headers.delete("content-encoding")
-  return new Response(response.body.pipeThrough(createBridgeUnwrapStream(allowedToolNames)), {
+  return new Response(response.body.pipeThrough(createBridgeUnwrapStream(allowedToolNames, options)), {
     status: response.status,
     statusText: response.statusText,
     headers,

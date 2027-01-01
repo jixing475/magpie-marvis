@@ -77,20 +77,23 @@ export async function marvisExt(acct, identity) {
  * 模型网关的完整请求头。
  *
  * @param {{ openid: string, accessToken: string, guid: string, loginType?: string }} acct
- * @param {{ scene?: string, agentTag?: string, model?: string, conversationId?: string, responseId?: string }} [opts]
+ * @param {{ scene?: string, agentTag?: string, model?: string, conversationId?: string, responseId?: string, alignPlatformHeaders?: boolean }} [opts]
  * @returns {Promise<Record<string, string>>}
  */
 export async function llmHeaders(acct, opts = {}) {
   const identity = requestIdentity(acct, opts)
   const ext = await marvisExt(acct, identity)
+  const effectivePlatform =
+    process.env.MARVIS_CLIENT_PLATFORM || (process.platform === "darwin" ? "Mac" : "Windows")
+  const alignMac = Boolean(opts.alignPlatformHeaders && /^mac/i.test(effectivePlatform))
   return {
     Accept: "application/json",
     "Content-Type": "application/json",
     "User-Agent": CLIENT,
     "X-Stainless-Lang": "python",
     "X-Stainless-Package-Version": "2.32.0",
-    "X-Stainless-OS": "Windows",
-    "X-Stainless-Arch": "other:amd64",
+    "X-Stainless-OS": alignMac ? "MacOS" : "Windows",
+    "X-Stainless-Arch": alignMac ? (process.arch === "arm64" ? "arm64" : "x64") : "other:amd64",
     "X-Stainless-Runtime": "CPython",
     "X-Stainless-Runtime-Version": "3.11.9",
     "X-Stainless-Async": "async:asyncio",
