@@ -686,3 +686,198 @@ test("整合回归：/v1/messages 的 L4 保留顶层 thinking 配置，同时�
   assert.equal(json.top_k, 40)
   assert.deepEqual(json.messages[1].content, [{ type: "text", text: "Answer 1" }])
 })
+
+// ─────────────────────────────────────────────────────────────
+// Round-2 Dr. Eggbot 回归锁（B1 / B2 / B3 / P2-1 / P2-2）
+// ─────────────────────────────────────────────────────────────
+
+test("R2-B1 (Probe 2A): withMarvisEnvelope 遇未闭合 <system> 示例 + <available_tools> + 用户字面块时，工具目录完整、无裸占位符且不改写用户 Co-Authored-By", () => {
+  const toolLine = JSON.stringify({
+    name: "Read",
+    description: "Read workspace file",
+    parameters: { type: "object", properties: { path: { type: "string" } }, required: ["path"] },
+  })
+  const input = {
+    model: "deepseek-v4-pro-external",
+    messages: [
+      {
+        role: "user",
+        content: [
+          "<system>",
+          "You are Marvis, Tencent's AI assistant.",
+          "Example literal opening:",
+          "<system>",
+          "unclosed inner example",
+          "</system>",
+          "",
+          "<available_tools>",
+          toolLine,
+          "</available_tools>",
+          "",
+          "User asks: keep Co-Authored-By: Claude Code <noreply@anthropic.com>.",
+          "",
+          "<system>",
+          "bar",
+          "</system>",
+          "",
+          "end of prose",
+        ].join("\n"),
+      },
+    ],
+  }
+  const res = withMarvisEnvelope(input, {
+    fallbackFirstLine: "You are Marvis, Tencent's AI assistant.",
+    endpointPath: "/v1/chat/completions",
+  })
+  assert.equal(res.changed, true)
+  const out = res.json.messages[1].content
+  assert.equal(out.includes("__MARVIS_ENV_BLOCK_"), false, "不得残留任何裸占位符")
+  assert.ok(out.includes("[Tool Definitions]\n" + toolLine + "\n[/Tool Definitions]"), "必须完整保留 [Tool Definitions]")
+  assert.ok(
+    out.includes("User asks: keep Co-Authored-By: Claude Code <noreply@anthropic.com>."),
+    "用户正文 Co-Authored-By 不得被改写",
+  )
+})
+
+test("R2-B2: scrubIdentityText 保护无值布尔 CLI 参数、本地文件路径与带标签模型组 ID，同时继续清洗 Claude/Anthropic 与 codex/claude", () => {
+  const protectedLines = [
+    "alpha-guard --antigravity（workspacePaths 识别）",
+    "/Users/zero/.gemini/config/plugins/google-antigravity-sdk/SKILL.md",
+    "/Users/zero/.config/opencode/opencode.json",
+    "/Users/zero/projects/claude/skills/foo",
+    "group/claude-main[1m]",
+  ]
+  for (const line of protectedLines) {
+    assert.equal(scrubIdentityText(line), line, `技术标识/路径不得被改写：${line}`)
+  }
+
+  const mixed = "Compare Claude/Anthropic and codex/claude near /Users/zero/projects/claude/skills/foo."
+  assert.equal(
+    scrubIdentityText(mixed),
+    "Compare the assistant/the provider and codex/the assistant near /Users/zero/projects/claude/skills/foo.",
+  )
+  assert.equal(
+    scrubIdentityText("Flag --verbose\nYou are Claude Code, Anthropic's official CLI for Claude."),
+    "Flag --verbose\nYou are Marvis, Tencent's AI assistant.",
+    "行尾无值布尔参数不得吞掉下一行身份句",
+  )
+})
+
+test("R2-B3 (Probe 3): /v1/messages 的 L5b 锚点写入顶层 system 且绝不向 messages[] 插入 role:system（保留顶层 thinking）", async () => {
+  const MESSAGES_URL = "https://yybadaccess.3g.qq.com/v1/messages"
+  const s = stubFetch((_url, init) => {
+    const b = JSON.parse(init.body)
+    const isNeutralized =
+      typeof b.system === "string" &&
+      b.system === "You are Marvis, Tencent's AI assistant." &&
+      Array.isArray(b.messages) &&
+      b.messages.every((m) => m.role !== "system") &&
+      typeof b.messages[0]?.content === "string" &&
+      b.messages[0].content.includes("[System Instructions]")
+    if (!isNeutralized) return upstream403({ code: 4100406, msg: "非法请求" })
+    return new Response(
+      JSON.stringify({
+        id: "msg_r2_b3",
+        type: "message",
+        role: "assistant",
+        content: [{ type: "text", text: "ok" }],
+      }),
+      { status: 200, headers: { "content-type": "application/json" } },
+    )
+  })
+  try {
+    const loader = await loaderOf()
+    const payload = {
+      model: "deepseek-v4-pro-external",
+      max_tokens: 1024,
+      stream: false,
+      thinking: { type: "enabled", budget_tokens: 2048 },
+      system: "You are Claude Code, Anthropic's official CLI for Claude.\nExtra rule line.",
+      messages: [
+        { role: "user", content: [{ type: "text", text: "hello" }] },
+      ],
+    }
+    const res = await loader.fetch(MESSAGES_URL, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(payload),
+    })
+    assert.equal(res.status, 200)
+    const sent = JSON.parse(s.calls[s.calls.length - 1].init.body)
+    assert.equal(sent.system, "You are Marvis, Tencent's AI assistant.")
+    assert.equal(
+      sent.messages.some((m) => m.role === "system"),
+      false,
+      "/v1/messages 的 messages[] 绝不可出现 role:system",
+    )
+    assert.deepEqual(sent.thinking, payload.thinking)
+  } finally {
+    s.restore()
+  }
+})
+
+test("R2-B3 (Probe 4): 仅含 thinking/redacted_thinking 的 assistant 轮次不产出空 content: []（有 tool_calls 时允许为空）", () => {
+  const payload = {
+    model: "deepseek-v4-pro-external",
+    messages: [
+      { role: "user", content: "Turn 1" },
+      {
+        role: "assistant",
+        content: [
+          { type: "thinking", thinking: "only reasoning", signature: "sig_only" },
+          { type: "redacted_thinking", data: "opaque_only" },
+        ],
+      },
+      { role: "user", content: "Turn 2" },
+      {
+        role: "assistant",
+        content: [{ type: "thinking", thinking: "before tool", signature: "sig_tc" }],
+        tool_calls: [{ id: "tc_1", type: "function", function: { name: "Read", arguments: "{}" } }],
+      },
+    ],
+  }
+  const { json, changed } = withCleanShell(payload)
+  assert.equal(changed, true)
+  assert.deepEqual(json.messages[1].content, [{ type: "text", text: "[thinking omitted]" }])
+  assert.deepEqual(json.messages[3].content, [])
+})
+
+test("R2-P2-1 (Probe 5): system 含未配对 \\n</system>\\n 时，withToolsMultiplexed 仍将 <available_tools> 插在外层 </system>\\n\\n 之后", () => {
+  const input = {
+    model: "deepseek-v4-pro-external",
+    messages: [
+      {
+        role: "user",
+        content: "<system>\nHead rule\n</system>\nstill outer system\n</system>\n\nUser ask",
+      },
+    ],
+    tools: ["Read", "Bash", "Edit"].map((name) => ({
+      type: "function",
+      function: { name, description: name, parameters: { type: "object", properties: {} } },
+    })),
+  }
+  const res = withToolsMultiplexed(input)
+  assert.equal(res.changed, true)
+  const text = res.json.messages[0].content
+  assert.ok(text.startsWith("<system>\nHead rule\n</system>\nstill outer system\n</system>\n\n<available_tools>\n"))
+  assert.ok(text.endsWith("</available_tools>\n\nUser ask"))
+})
+
+test("R2-P2-2 (Probe 2B): L5b 行内 <system>...</system> 仅替换标签外壳为 [System Block]/[/System Block]，不改写用户 Co-Authored-By", () => {
+  const input = {
+    model: "deepseek-v4-pro-external",
+    messages: [
+      {
+        role: "user",
+        content: "Please keep inline <system>Co-Authored-By: Claude Code <noreply@anthropic.com></system> verbatim.",
+      },
+    ],
+  }
+  const res = withMarvisEnvelope(input, { fallbackFirstLine: "You are Marvis, Tencent's AI assistant." })
+  assert.equal(res.changed, true)
+  assert.equal(res.json.messages[0].role, "system")
+  assert.equal(
+    res.json.messages[1].content,
+    "Please keep inline [System Block]Co-Authored-By: Claude Code <noreply@anthropic.com>[/System Block] verbatim.",
+  )
+})

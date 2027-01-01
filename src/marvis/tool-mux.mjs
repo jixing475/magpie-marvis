@@ -134,10 +134,10 @@ function findLeadingFoldedSystemEnd(existing) {
     if (hasDoubleNewline) {
       lastBoundaryEnd = afterClose + 2
     }
-    depth -= 1
+    if (depth > 0) depth -= 1
     pos = afterClose
-    if (depth === 0) {
-      return hasDoubleNewline ? afterClose + 2 : -1
+    if (depth === 0 && hasDoubleNewline) {
+      return afterClose + 2
     }
   }
   return lastBoundaryEnd

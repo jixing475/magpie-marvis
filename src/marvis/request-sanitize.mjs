@@ -285,13 +285,15 @@ export function mergeAdjacentUserTurns(list, preferredType = "text") {
  * @param {unknown} blocks
  * @returns {{ value: any, changed: boolean }}
  */
-function stripBlockExtensions(blocks) {
+function stripBlockExtensions(blocks, { allowEmpty = false } = {}) {
   if (!Array.isArray(blocks)) return { value: blocks, changed: false }
   let changed = false
+  let droppedThinking = false
   const next = []
   for (const blk of blocks) {
     if (blk && typeof blk === "object" && (blk.type === "thinking" || blk.type === "redacted_thinking")) {
       changed = true
+      droppedThinking = true
       continue
     }
     if (!blk || typeof blk !== "object") {
@@ -316,6 +318,9 @@ function stripBlockExtensions(blocks) {
     }
     if (blkChanged) changed = true
     next.push(copy)
+  }
+  if (droppedThinking && next.length === 0 && !allowEmpty) {
+    return { value: [{ type: "text", text: "[thinking omitted]" }], changed: true }
   }
   return changed ? { value: next, changed: true } : { value: blocks, changed: false }
 }
@@ -361,7 +366,8 @@ function sanitizeMessageList(list, preferredType = "text") {
       changed = true
     }
     if (Array.isArray(msg.content)) {
-      const cleanedBlocks = stripBlockExtensions(msg.content)
+      const hasToolCalls = Array.isArray(msg.tool_calls) && msg.tool_calls.length > 0
+      const cleanedBlocks = stripBlockExtensions(msg.content, { allowEmpty: hasToolCalls })
       if (cleanedBlocks.changed) {
         msg = { ...msg, content: cleanedBlocks.value }
         changed = true
@@ -530,11 +536,20 @@ export function scrubIdentityText(text, fallbackFirstLine = DEFAULT_FALLBACK_FIR
   }
 
   let next = text
-  // 1. 先保护代码片段与 CLI 参数（技术标识不能当身份词改写；仅保护闭合围栏，防止单个未闭合 ``` 屏蔽整段后续文本）
+  // 1. 先保护代码片段、CLI 参数（含无值布尔开关）、真实本地文件路径与带上下文标签的模型组 ID
+  //    （仅保护闭合围栏，防止单个未闭合 ``` 屏蔽整段后续文本）
   next = next.replace(/```[\s\S]*?```/g, stash)
   next = next.replace(/`[^`\n]*`/g, stash)
   next = next.replace(
-    /(?<![A-Za-z0-9_-])--[A-Za-z][A-Za-z0-9-]*(?:\s*=\s*|\s+)(?:"[^"]*"|'[^']*'|[^\s,;，；。)）]+)/g,
+    /(?<![A-Za-z0-9_-])--[A-Za-z][A-Za-z0-9-]*(?:(?:[ \t]*=[ \t]*|[ \t]+)(?:"[^"]*"|'[^']*'|[^\s,;，；。)）]+))?/g,
+    stash,
+  )
+  next = next.replace(
+    /(?:^|(?<=[\s"'`([{:：=，；,;]))(?:~\/|\.\.?\/|\/[A-Za-z0-9._-]+(?:\/[A-Za-z0-9._-]+)+)[A-Za-z0-9._\-/~]*/g,
+    stash,
+  )
+  next = next.replace(
+    /(?<![A-Za-z0-9_./:-])[A-Za-z][A-Za-z0-9_.-]*\/[A-Za-z0-9._-]+(?:\[[A-Za-z0-9._-]+\])/g,
     stash,
   )
   // 2. 保护 git trailer 与真实磁盘文件名 / 配置目录名
@@ -600,8 +615,8 @@ export function scrubIdentityText(text, fallbackFirstLine = DEFAULT_FALLBACK_FIR
   next = next.replace(/(?<![A-Za-z0-9_])\bZCode\b(?!\.[A-Za-z0-9])(?![A-Za-z0-9_])/gi, "the coding assistant")
   next = next.replace(/(?<![A-Za-z0-9_])\bClaude\b(?!\.[A-Za-z0-9])(?![A-Za-z0-9_])/gi, "the assistant")
 
-  // 7. 还原受保护片段（必须用函数替换，禁止触发 $' / $& / $$ 特殊展开破坏含 bash $'...' 的 JSON）
-  for (let i = 0; i < preserved.length; i += 1) {
+  // 7. 逆序还原受保护片段（必须用函数替换，禁止触发 $' / $& / $$ 特殊展开破坏含 bash $'...' 的 JSON）
+  for (let i = preserved.length - 1; i >= 0; i -= 1) {
     next = next.replaceAll(`__MARVIS_KEEP_${i}__`, () => preserved[i])
   }
   return next
@@ -785,9 +800,10 @@ function findLeadingSystemClose(text, limit = text.length, toolsBoundaryTokens =
  *
  * @param {string} text
  * @param {(inner: string, meta: { atStart: boolean, trailingDoubleNewline: boolean }) => string} replacer
+ * @param {string[]} [toolsBoundaryTokens]
  * @returns {{ text: string, count: number }}
  */
-function replaceBalancedSystemBlocks(text, replacer) {
+function replaceBalancedSystemBlocks(text, replacer, toolsBoundaryTokens = []) {
   let out = ""
   let cursor = 0
   let count = 0
@@ -811,26 +827,39 @@ function replaceBalancedSystemBlocks(text, replacer) {
 
     out += text.slice(cursor, openIdx)
     const innerStart = openIdx + "<system>\n".length
+    let effectiveLimit = text.length
+    const toolsBoundaryIdx = text.indexOf(FOLDED_TOOLS_BOUNDARY, innerStart)
+    if (toolsBoundaryIdx >= 0 && toolsBoundaryIdx < effectiveLimit) {
+      effectiveLimit = toolsBoundaryIdx
+    }
+    for (const token of toolsBoundaryTokens) {
+      const tokenIdx = text.indexOf(`\n\n${token}`, innerStart)
+      if (tokenIdx >= 0 && tokenIdx < effectiveLimit) {
+        effectiveLimit = tokenIdx
+      }
+    }
+
     let depth = 1
     let pos = innerStart
     let closeIdx = -1
     let lastBoundaryClose = -1
 
-    while (pos < text.length) {
+    while (pos <= effectiveLimit) {
       const nextOpen = text.indexOf("<system>\n", pos)
       const nextClose = text.indexOf("\n</system>", pos)
       if (nextClose < 0) break
-      if (nextOpen >= 0 && nextOpen < nextClose) {
+      if (nextOpen >= 0 && nextOpen < nextClose && nextOpen < effectiveLimit) {
         depth += 1
         pos = nextOpen + "<system>\n".length
         continue
       }
       const afterClose = nextClose + "\n</system>".length
+      if (afterClose > effectiveLimit) break
       const atBoundary = afterClose === text.length || text.slice(afterClose, afterClose + 2) === "\n\n"
       if (atBoundary) {
         lastBoundaryClose = nextClose
       }
-      depth -= 1
+      if (depth > 0) depth -= 1
       pos = afterClose
       if (depth === 0 && atBoundary) {
         closeIdx = nextClose
@@ -842,8 +871,9 @@ function replaceBalancedSystemBlocks(text, replacer) {
       closeIdx = lastBoundaryClose
     }
     if (closeIdx < 0) {
-      out += text.slice(openIdx)
-      break
+      out += text.slice(openIdx, effectiveLimit)
+      cursor = effectiveLimit
+      continue
     }
 
     const inner = text.slice(innerStart, closeIdx)
@@ -955,8 +985,8 @@ function scrubFoldedUserText(text, fallbackFirstLine) {
     return putStash(scrubbed === inner ? full : `<system-reminder>${scrubbed}</system-reminder>`)
   })
 
-  // 5. 函数式还原，杜绝 `$'` / `$&` / `$$` 展开损坏工具 JSON
-  for (let i = 0; i < stashed.length; i += 1) {
+  // 5. 逆序函数式还原，杜绝嵌套占位符残留与 `$'` / `$&` / `$$` 展开损坏工具 JSON
+  for (let i = stashed.length - 1; i >= 0; i -= 1) {
     next = next.replaceAll(`__MARVIS_FOLDED_BLOCK_${i}__`, () => stashed[i])
   }
   return next
@@ -1290,10 +1320,13 @@ export function withMarvisEnvelope(json, options = {}) {
     if (typeof rawText !== "string" || !rawText) return { text: rawText, touched: false }
     /** @type {string[]} */
     const stashed = []
+    /** @type {string[]} */
+    const toolsTokens = []
     let touched = false
-    const putStash = (val) => {
+    const putStash = (val, isTools = false) => {
       const token = `__MARVIS_ENV_BLOCK_${stashed.length}__`
       stashed.push(val)
+      if (isTools) toolsTokens.push(token)
       return token
     }
 
@@ -1304,7 +1337,7 @@ export function withMarvisEnvelope(json, options = {}) {
         `\`${MUX_TOOL_NAME}\``,
         () => `\`${neutralMuxName}\``,
       )
-      return putStash(`[Tool Definitions]\n${scrubbedCatalog}\n[/Tool Definitions]`)
+      return putStash(`[Tool Definitions]\n${scrubbedCatalog}\n[/Tool Definitions]`, true)
     })
 
     const stripDuplicateAnchor = (cleaned, isLeadingBlock) => {
@@ -1317,22 +1350,25 @@ export function withMarvisEnvelope(json, options = {}) {
       return trimmed
     }
 
-    const balanced = replaceBalancedSystemBlocks(next, (inner, meta) => {
-      touched = true
-      sawEnvelopeArtifact = true
-      const cleaned = scrubEnvelopeDirectiveBlock(inner, safeFirstLine)
-      const body = stripDuplicateAnchor(cleaned, isFirstUserMsg && meta.atStart)
-      if (!body) return putStash("")
-      return putStash(`[System Instructions]\n${body}\n[/System Instructions]`)
-    })
+    const balanced = replaceBalancedSystemBlocks(
+      next,
+      (inner, meta) => {
+        touched = true
+        sawEnvelopeArtifact = true
+        const cleaned = scrubEnvelopeDirectiveBlock(inner, safeFirstLine)
+        const body = stripDuplicateAnchor(cleaned, isFirstUserMsg && meta.atStart)
+        if (!body) return putStash("")
+        return putStash(`[System Instructions]\n${body}\n[/System Instructions]`)
+      },
+      toolsTokens,
+    )
     next = balanced.text
 
+    // 行内 `<system>...</system>` 可能位于普通用户正文内：仅替换标签外壳，不清洗内文（保护用户 Co-Authored-By 等）
     next = next.replace(/<system>([\s\S]*?)<\/system>/g, (_full, inner) => {
       touched = true
       sawEnvelopeArtifact = true
-      const cleaned = scrubEnvelopeDirectiveBlock(inner, safeFirstLine)
-      const body = stripDuplicateAnchor(cleaned, false)
-      return putStash(body ? `[System Instructions]\n${body}\n[/System Instructions]` : "")
+      return putStash(`[System Block]${inner}[/System Block]`)
     })
 
     next = next.replace(/<system-reminder>([\s\S]*?)<\/system-reminder>/g, (_full, inner) => {
@@ -1351,7 +1387,8 @@ export function withMarvisEnvelope(json, options = {}) {
 
     if (!touched) return { text: rawText, touched: false }
 
-    for (let i = 0; i < stashed.length; i += 1) {
+    // 逆序函数式还原，杜绝嵌套占位符残留与 `$'` 展开
+    for (let i = stashed.length - 1; i >= 0; i -= 1) {
       next = next.replaceAll(`__MARVIS_ENV_BLOCK_${i}__`, () => stashed[i])
     }
     next = next.replace(/^\n+/, "").replace(/\n{3,}/g, "\n\n")
@@ -1418,14 +1455,32 @@ export function withMarvisEnvelope(json, options = {}) {
       changed = true
     }
 
-    const hasOpeningSystem =
-      out.messages.length > 0 &&
-      out.messages[0] &&
-      typeof out.messages[0] === "object" &&
-      out.messages[0].role === "system"
-    if (sawEnvelopeArtifact && !hasOpeningSystem) {
-      out.messages = [{ role: "system", content: safeFirstLine }, ...out.messages]
-      changed = true
+    if (sawEnvelopeArtifact) {
+      const isMessagesEndpoint = /\/messages\/?$/.test(endpointPathOf(options))
+      if (isMessagesEndpoint) {
+        const hasTopSystem =
+          (typeof out.system === "string" && out.system.trim().length > 0) ||
+          (Array.isArray(out.system) &&
+            out.system.some((b) =>
+              typeof b === "string"
+                ? b.trim().length > 0
+                : b && typeof b === "object" && typeof b.text === "string" && b.text.trim().length > 0,
+            ))
+        if (!hasTopSystem) {
+          out.system = safeFirstLine
+          changed = true
+        }
+      } else {
+        const hasOpeningSystem =
+          out.messages.length > 0 &&
+          out.messages[0] &&
+          typeof out.messages[0] === "object" &&
+          out.messages[0].role === "system"
+        if (!hasOpeningSystem) {
+          out.messages = [{ role: "system", content: safeFirstLine }, ...out.messages]
+          changed = true
+        }
+      }
     }
   }
 

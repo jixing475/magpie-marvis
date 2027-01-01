@@ -1087,7 +1087,7 @@ export function loaderHook(input, options = {}) {
                 }
               }
               if (firstLine.marvisEnvelope && windows && now < windows.marvisEnvelopeUntil) {
-                const envRes = withMarvisEnvelope(json, { fallbackFirstLine: firstLine.text })
+                const envRes = withMarvisEnvelope(json, { fallbackFirstLine: firstLine.text, endpointPath })
                 if (envRes.changed) {
                   json = envRes.json
                   marvisEnvelopeUpfront = true
@@ -1457,7 +1457,7 @@ export function loaderHook(input, options = {}) {
                   const cleanRes = firstLine.cleanShell
                     ? withCleanShell(baseJson, endpointPath)
                     : { json: baseJson, changed: false }
-                  const envRes = withMarvisEnvelope(cleanRes.json, { fallbackFirstLine: firstLine.text })
+                  const envRes = withMarvisEnvelope(cleanRes.json, { fallbackFirstLine: firstLine.text, endpointPath })
                   const advancesBeyondUpfront =
                     (envRes.changed && !marvisEnvelopeUpfront) ||
                     (marvisEnvelopeUpfront &&
