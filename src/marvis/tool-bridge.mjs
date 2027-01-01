@@ -18,7 +18,18 @@
 
 import { randomUUID } from "node:crypto"
 import { OFFICIAL_SYSTEM_PREFIX } from "./official-system.mjs"
-import { endpointPathOf, mergeAdjacentUserTurns } from "./request-sanitize.mjs"
+import {
+  DEFAULT_FALLBACK_FIRST_LINE,
+  endpointPathOf,
+  mergeAdjacentUserTurns,
+  neutralizeHarnessXmlTags,
+  neutralizeUserEnvelopeString,
+  scrubDirectiveDescription,
+  scrubDirectiveSchemaDescriptions,
+  scrubEnvelopeDirectiveBlock,
+  stripArmorMarkersOutsidePrompt,
+  stripMessageExtensions,
+} from "./request-sanitize.mjs"
 
 const OPEN_TAG = "<tool_call>"
 const CLOSE_TAG = "</tool_call>"
@@ -79,15 +90,24 @@ function prependTextToContent(content, prefix) {
   return base ? `${prefix}\n\n${base}` : prefix
 }
 
-function toolDefinitionOf(tool) {
+function toolDefinitionOf(tool, fallbackFirstLine = DEFAULT_FALLBACK_FIRST_LINE) {
   if (!tool || typeof tool !== "object") return null
   const fn = tool.function && typeof tool.function === "object" ? tool.function : tool
   const name = typeof fn.name === "string" ? fn.name.trim() : ""
   if (!name) return null
+  const rawDesc = typeof fn.description === "string" ? fn.description.trim() : ""
+  const description = rawDesc
+    ? neutralizeHarnessXmlTags(
+        scrubDirectiveDescription(rawDesc, fallbackFirstLine).replace(/<\/?system-reminder>/gi, "[Context Note]"),
+        { preserveCodeSpans: false },
+      )
+    : ""
+  const rawParams = fn.parameters ?? fn.input_schema ?? { type: "object", properties: {} }
+  const parameters = scrubDirectiveSchemaDescriptions(rawParams, fallbackFirstLine).schema
   return {
     name,
-    description: typeof fn.description === "string" ? fn.description.trim() : "",
-    parameters: fn.parameters ?? fn.input_schema ?? { type: "object", properties: {} },
+    description,
+    parameters,
   }
 }
 
@@ -226,7 +246,7 @@ function buildToolCatalogBlock(defs, toolChoice) {
  * 构建 L5c 官方前缀 + 文本工具桥接请求体（严禁删减 system 或 tools）。
  *
  * @param {any} json
- * @param {{ endpointPath?: string, officialPrefix?: string, preserveSystemRole?: boolean }} [options]
+ * @param {{ endpointPath?: string, officialPrefix?: string, preserveSystemRole?: boolean, fallbackFirstLine?: string }} [options]
  * @returns {{ json: any, changed: boolean, bridgedTools: boolean, allowedToolNames: Set<string> }}
  */
 export function withOfficialBridge(json, options = {}) {
@@ -237,6 +257,10 @@ export function withOfficialBridge(json, options = {}) {
     typeof options.officialPrefix === "string" && options.officialPrefix.trim()
       ? options.officialPrefix
       : OFFICIAL_SYSTEM_PREFIX
+  const safeFirstLine =
+    typeof options.fallbackFirstLine === "string" && options.fallbackFirstLine.trim()
+      ? options.fallbackFirstLine.trim()
+      : DEFAULT_FALLBACK_FIRST_LINE
   const preserveSystemRole = options.preserveSystemRole === true
   const endpointPath = endpointPathOf(options)
   const isMessagesEndpoint = /\/messages\/?$/.test(endpointPath)
@@ -255,13 +279,13 @@ export function withOfficialBridge(json, options = {}) {
   if (canBridgeTools) {
     if (Array.isArray(out.tools) && out.tools.length > 0) {
       for (const tool of out.tools) {
-        const def = toolDefinitionOf(tool)
+        const def = toolDefinitionOf(tool, safeFirstLine)
         if (def) defs.push(def)
       }
     }
     if (Array.isArray(out.functions) && out.functions.length > 0) {
       for (const fn of out.functions) {
-        const def = toolDefinitionOf(fn)
+        const def = toolDefinitionOf(fn, safeFirstLine)
         if (def && !defs.some((d) => d.name === def.name)) defs.push(def)
       }
     }
@@ -290,12 +314,17 @@ export function withOfficialBridge(json, options = {}) {
   }
 
   // 2. 处理 /v1/messages 与 /v1/responses 顶层 system / instructions
+  const pushCleanDirective = (rawDirective) => {
+    const cleaned = scrubEnvelopeDirectiveBlock(rawDirective, safeFirstLine).trim()
+    if (cleaned) collectedSystem.push(cleaned)
+  }
+
   const collectedSystem = []
   if (typeof out.system !== "undefined") {
     const sysText = textOf(out.system).trim()
     if (sysText) {
       const withoutPrefix = sysText.startsWith(prefix) ? sysText.slice(prefix.length).trim() : sysText
-      if (withoutPrefix) collectedSystem.push(withoutPrefix)
+      if (withoutPrefix) pushCleanDirective(withoutPrefix)
     }
     if (!isMessagesEndpoint) {
       delete out.system
@@ -306,7 +335,7 @@ export function withOfficialBridge(json, options = {}) {
     const instText = out.instructions.trim()
     if (instText) {
       const withoutPrefix = instText.startsWith(prefix) ? instText.slice(prefix.length).trim() : instText
-      if (withoutPrefix) collectedSystem.push(withoutPrefix)
+      if (withoutPrefix) pushCleanDirective(withoutPrefix)
     }
     if (!isResponsesEndpoint) {
       delete out.instructions
@@ -316,9 +345,15 @@ export function withOfficialBridge(json, options = {}) {
 
   if (Array.isArray(out.messages)) {
     const nextMsgs = []
+    let seenFirstUser = false
     for (const raw of out.messages) {
       if (!raw || typeof raw !== "object") continue
       let msg = raw
+      const strippedExt = stripMessageExtensions(msg)
+      if (strippedExt.changed) {
+        msg = strippedExt.msg
+        changed = true
+      }
       const flat = flattenPureTextContent(msg.content)
       if (flat !== msg.content) {
         msg = { ...msg, content: flat }
@@ -328,10 +363,53 @@ export function withOfficialBridge(json, options = {}) {
         const t = textOf(msg.content).trim()
         if (t) {
           const withoutPrefix = t.startsWith(prefix) ? t.slice(prefix.length).trim() : t
-          if (withoutPrefix) collectedSystem.push(withoutPrefix)
+          if (withoutPrefix) pushCleanDirective(withoutPrefix)
         }
         changed = true
         continue
+      }
+      // 在摊平 role:"tool" 之前仅对真实 user 轮次中性化 <system-reminder>、残留折叠 <system>、
+      // harness XML 注入标签与 armor 锚点，100% 不改写 tool_result 与 assistant 输出正文。
+      if (msg.role === "user") {
+        const isFirstUser = !seenFirstUser
+        seenFirstUser = true
+        if (typeof msg.content === "string") {
+          const r = neutralizeUserEnvelopeString(msg.content, {
+            fallbackFirstLine: safeFirstLine,
+            isFirstUserMsg: isFirstUser,
+          })
+          if (r.touched) {
+            msg = { ...msg, content: r.text }
+            changed = true
+          }
+        } else if (Array.isArray(msg.content)) {
+          let blkTouched = false
+          let firstTextSeen = false
+          const nextBlocks = msg.content.map((blk) => {
+            if (!blk || typeof blk !== "object" || blk.type !== "text" || typeof blk.text !== "string") return blk
+            const r = neutralizeUserEnvelopeString(blk.text, {
+              fallbackFirstLine: safeFirstLine,
+              isFirstUserMsg: isFirstUser && !firstTextSeen,
+            })
+            firstTextSeen = true
+            if (!r.touched) return blk
+            blkTouched = true
+            return { ...blk, text: r.text }
+          })
+          if (blkTouched) {
+            msg = { ...msg, content: nextBlocks }
+            changed = true
+          }
+        }
+      } else if (
+        (msg.role === "tool" || msg.role === "function" || msg.role === "assistant") &&
+        typeof msg.content === "string"
+      ) {
+        const deArmored = stripArmorMarkersOutsidePrompt(msg.content)
+        if (deArmored !== msg.content) {
+          msg = { ...msg, content: deArmored }
+          changed = true
+        }
       }
       nextMsgs.push(msg)
     }
@@ -411,6 +489,61 @@ export function withOfficialBridge(json, options = {}) {
     if (out.instructions !== targetInst) {
       out.instructions = targetInst
       changed = true
+    }
+    if (typeof out.input === "string") {
+      const r = neutralizeUserEnvelopeString(out.input, { fallbackFirstLine: safeFirstLine })
+      if (r.touched) {
+        out.input = r.text
+        changed = true
+      }
+    } else if (Array.isArray(out.input)) {
+      let inputChanged = false
+      let seenFirstUser = false
+      const nextInput = out.input.map((item) => {
+        if (!item || typeof item !== "object" || item.role !== "user") return item
+        const isFirstUser = !seenFirstUser
+        seenFirstUser = true
+        if (typeof item.content === "string") {
+          const r = neutralizeUserEnvelopeString(item.content, {
+            fallbackFirstLine: safeFirstLine,
+            isFirstUserMsg: isFirstUser,
+          })
+          if (!r.touched) return item
+          inputChanged = true
+          return { ...item, content: r.text }
+        }
+        if (Array.isArray(item.content)) {
+          let blkTouched = false
+          let firstTextSeen = false
+          const nextBlocks = item.content.map((blk) => {
+            if (
+              !blk ||
+              typeof blk !== "object" ||
+              (blk.type !== "input_text" && blk.type !== "text") ||
+              typeof blk.text !== "string"
+            ) {
+              return blk
+            }
+            const r = neutralizeUserEnvelopeString(blk.text, {
+              fallbackFirstLine: safeFirstLine,
+              isFirstUserMsg: isFirstUser && !firstTextSeen,
+            })
+            firstTextSeen = true
+            if (!r.touched) return blk
+            blkTouched = true
+            return { ...blk, text: r.text }
+          })
+          if (blkTouched) {
+            inputChanged = true
+            return { ...item, content: nextBlocks }
+          }
+        }
+        return item
+      })
+      if (inputChanged) {
+        out.input = nextInput
+        changed = true
+      }
     }
     if (catalogBlock) {
       if (typeof out.input === "string") {

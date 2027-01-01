@@ -3,6 +3,15 @@
 > 每个版本一节，**一条一行**，说用户能感知的变化。
 > 格式与规矩见 [UPDATING.md](./UPDATING.md)。
 
+## 0.3.10 — 2027-01-02
+
+**修（修复 0.3.9 后长历史多轮会话与 macOS 现签票据在 `L5c_official_bridge` 下仍触发 `403 / 4100406` 的四处漏网特征）**
+
+- `L5c_official_bridge` 补齐 `user` 轮次信封中性化与指令块深度清洗（`src/marvis/tool-bridge.mjs`、`src/marvis/request-sanitize.mjs`）：将多轮对话与 `withCleanShell` 就地折叠残留的 `<system-reminder>`、平衡 `<system>` 块及客户端 harness 注入标签（`<task-notification>`、`<tools-used-before-summary>`、`<command-name>`、`<local-command-stdout>` 等）统一中性化为方括号段落头，同时清洗指令/工具描述/提醒块内围栏或反引号包裹的第三方署名模板（`noreply@anthropic.com`、`claude.com/claude-code`）与厂商 SDK/模型族标识（`` `@anthropic-ai` ``、`` `us.anthropic.*` ``、`` `claude-opus-*` ``），100% 保留系统指令、全部工具 schema、`tool_result` 原文、用户代码围栏与 `CLAUDE.md`/`.claude/*`/相对路径
+- `withCleanShell` 与 `withOfficialBridge` 剥离多轮历史消息对象上的 `reasoning_content` / `reasoning` / `thinking` / `thinking_signature` / `providerOptions` 等非标准扩展字段，纯思考无文本历史 `assistant` 轮次自动补齐 `[thinking omitted]` 防止产生空消息
+- macOS 原生 Beacon `uskey` 现签业务 ID 与客户端元信息对齐官方桌面端实测值（`src/marvis/beacon-mac.mjs`、`src/marvis/fingerprint.mjs`）：`businessId` 由 `"marvis"` 修正为官方客户端 `uskey_busi_id` `"7800255"`，macOS 下优先读取本机 `Marvis.app` 的 `0MAC06Y3ZMNM1MH4` appKey 与安装版本号
+- `403` 本地脱敏观测补齐（`src/marvis/forbidden-evidence.mjs`）：`summarizeRequestShape` 新增 `messageExtensionKeys` 与 `wrapperTags.harnessXml` 观测位，`redactDiagnosticText` 补齐闭合及未闭合 `<tool_call>` 与 harness XML 标签回显强脱敏
+
 ## 0.3.9 — 2027-01-01
 
 **修（应对 2027-01-01 上游双新规：`messages[0]` 官方桌面前缀 + 拒绝非空 `tools`，新增 `L5c_official_bridge` 与 round-2 安全/解析加固）**

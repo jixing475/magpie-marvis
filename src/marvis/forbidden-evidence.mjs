@@ -56,9 +56,19 @@ export function redactDiagnosticText(raw, maxChars = MAX_SNIPPET_CHARS) {
   s = s.replace(/\[System Instructions\][\s\S]*\[\/System Instructions\]/gi, "[REDACTED_PROMPT]")
   s = s.replace(/\[Context Note\][\s\S]*\[\/Context Note\]/gi, "[REDACTED_PROMPT]")
   s = s.replace(/\[Tool Definitions\][\s\S]*\[\/Tool Definitions\]/gi, "[REDACTED_TOOLS]")
+  s = s.replace(/<\s*tool_call(?![\w-])[^>]*>[\s\S]*<\s*\/\s*tool_call\s*>/gi, "[REDACTED_TOOL_CALL]")
+  s = s.replace(
+    /<\s*(task-notification|tools-used-before-summary|command-name|command-message|command-args|local-command-stdout|local-command-stderr|local-command-caveat|user-prompt-submit-hook)(?![\w-])[^>]*>[\s\S]*<\s*\/\s*\1\s*>/gi,
+    "[REDACTED_PROMPT]",
+  )
   s = s.replace(/\[System Instructions\][\s\S]*$/i, "[REDACTED_PROMPT]")
   s = s.replace(/\[Context Note\][\s\S]*$/i, "[REDACTED_PROMPT]")
   s = s.replace(/\[Tool Definitions\][\s\S]*$/i, "[REDACTED_TOOLS]")
+  s = s.replace(/<\s*tool_call(?![\w-])[\s\S]*$/i, "[REDACTED_TOOL_CALL]")
+  s = s.replace(
+    /<\s*(?:task-notification|tools-used-before-summary|command-name|command-message|command-args|local-command-stdout|local-command-stderr|local-command-caveat|user-prompt-submit-hook)(?![\w-])[\s\S]*$/i,
+    "[REDACTED_PROMPT]",
+  )
 
   // 显式凭据前缀与 Bearer / JWT
   s = s.replace(/\bBearer\s+[A-Za-z0-9._~+/-]+=*/gi, "Bearer [REDACTED_TOKEN]")
@@ -155,6 +165,18 @@ export function parseAndSanitizeUpstreamError(status, rawText) {
  * @param {unknown} json
  * @param {string | Record<string, any>} [endpointOrOptions]
  */
+const STANDARD_MESSAGE_KEYS = new Set([
+  "role",
+  "content",
+  "name",
+  "tool_calls",
+  "tool_call_id",
+  "function_call",
+])
+
+const HARNESS_XML_PROBE_RE =
+  /<\/?(?:task-notification|tools-used-before-summary|command-name|command-message|command-args|local-command-stdout|local-command-stderr|local-command-caveat|user-prompt-submit-hook|antml:[a-z_][a-z0-9_-]*)(?![\w-])/i
+
 export function summarizeRequestShape(json, endpointOrOptions) {
   if (!json || typeof json !== "object" || Array.isArray(json)) {
     return {
@@ -164,6 +186,7 @@ export function summarizeRequestShape(json, endpointOrOptions) {
       hasTopInstructions: false,
       messageCount: 0,
       arrayContentMessageCount: 0,
+      messageExtensionKeys: [],
       systemRoleIndices: [],
       midConversationSystemCount: 0,
       toolCount: 0,
@@ -172,6 +195,7 @@ export function summarizeRequestShape(json, endpointOrOptions) {
         foldedSystemXml: false,
         systemReminderXml: false,
         availableToolsXml: false,
+        harnessXml: false,
         neutralEnvelope: false,
       },
     }
@@ -182,12 +206,14 @@ export function summarizeRequestShape(json, endpointOrOptions) {
   const unofficialTopKeys = topKeys.filter((k) => !officialTopKeys.has(k))
   const msgs = Array.isArray(obj.messages) ? obj.messages : Array.isArray(obj.input) ? obj.input : []
   const systemRoleIndices = []
+  const messageExtensionKeySet = new Set()
   let seenNonSystem = false
   let midConversationSystemCount = 0
   let arrayContentMessageCount = 0
   let foldedSystemXml = false
   let systemReminderXml = false
   let availableToolsXml = false
+  let harnessXml = false
   let neutralEnvelope = false
 
   const scanTextTags = (s) => {
@@ -195,6 +221,7 @@ export function summarizeRequestShape(json, endpointOrOptions) {
     if (s.includes("<system>")) foldedSystemXml = true
     if (s.includes("<system-reminder>")) systemReminderXml = true
     if (s.includes("<available_tools>")) availableToolsXml = true
+    if (HARNESS_XML_PROBE_RE.test(s)) harnessXml = true
     if (
       s.includes("[System Instructions]") ||
       s.includes("[Context Note]") ||
@@ -214,6 +241,9 @@ export function summarizeRequestShape(json, endpointOrOptions) {
       seenNonSystem = true
     }
     if (m && typeof m === "object") {
+      for (const k of Object.keys(m)) {
+        if (!STANDARD_MESSAGE_KEYS.has(k)) messageExtensionKeySet.add(k)
+      }
       if (Array.isArray(m.content)) {
         arrayContentMessageCount += 1
         for (const blk of m.content) {
@@ -235,6 +265,7 @@ export function summarizeRequestShape(json, endpointOrOptions) {
     hasTopInstructions: typeof obj.instructions === "string" && obj.instructions.length > 0,
     messageCount: msgs.length,
     arrayContentMessageCount,
+    messageExtensionKeys: Array.from(messageExtensionKeySet).sort(),
     systemRoleIndices: systemRoleIndices.slice(0, 32),
     midConversationSystemCount,
     toolCount: Array.isArray(obj.tools) ? obj.tools.length : 0,
@@ -243,6 +274,7 @@ export function summarizeRequestShape(json, endpointOrOptions) {
       foldedSystemXml,
       systemReminderXml,
       availableToolsXml,
+      harnessXml,
       neutralEnvelope,
     },
   }

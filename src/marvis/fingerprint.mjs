@@ -24,7 +24,9 @@ import { dirname, join } from "node:path"
 import { fileURLToPath } from "node:url"
 import { shimAvailable, shimInit, shimQimei, shimUskey } from "./beacon-shim.mjs"
 import {
+  DEFAULT_USKEY_BUSI_ID,
   macAvailable,
+  macClientMeta,
   macErrorText,
   macInit,
   macNativeDir,
@@ -35,6 +37,9 @@ import {
 /** 与 beacon_shim 初始化用的 appKey / 版本。可用环境变量覆盖。 */
 const SHIM_APP_KEY = process.env.MARVIS_QIMEI_APPKEY || "0WIN06Y06DKV1IUQ"
 const SHIM_APP_VERSION = process.env.MARVIS_APP_VERSION || "1.60.3400.35"
+
+/** 官方客户端签发 uskey 的业务 ID（MarvisAgent / MarvisEngine 实测均为 "7800255"） */
+export const USKEY_BUSINESS_ID = process.env.MARVIS_USKEY_BUSI_ID || DEFAULT_USKEY_BUSI_ID
 
 const require = createRequire(import.meta.url)
 
@@ -84,11 +89,14 @@ function tryBeacon() {
  */
 export async function uskeyOf(acct = {}, identity = {}) {
   const busInfo = typeof acct === "string" ? "" : String(identity?.busInfo || "")
-  const businessId = typeof acct === "string" ? acct : "marvis"
+  const businessId = typeof acct === "string" ? acct : String(identity?.businessId || USKEY_BUSINESS_ID)
 
   // macOS：客户端自带 N-API 插件，不需要 C 桥，也不需要环境变量
   if (busInfo && process.platform === "darwin" && macAvailable()) {
-    if (await macInit(SHIM_APP_KEY, SHIM_APP_VERSION)) {
+    const macMeta = macClientMeta()
+    const macKey = process.env.MARVIS_QIMEI_APPKEY || macMeta.appKey
+    const macVer = process.env.MARVIS_APP_VERSION || macMeta.appVersion
+    if (await macInit(macKey, macVer)) {
       const ticket = macUskey(busInfo, businessId)
       if (ticket) return ticket
     }

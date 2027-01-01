@@ -21,7 +21,7 @@
 //               腾讯把 framework 放进客户端标准 Frameworks 目录时，可去掉复制逻辑。
 
 import { createRequire } from "node:module"
-import { cpSync, existsSync, mkdirSync, readdirSync, rmSync, statSync } from "node:fs"
+import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync } from "node:fs"
 import { dirname, join } from "node:path"
 import { fileURLToPath } from "node:url"
 
@@ -31,15 +31,51 @@ const HERE = dirname(fileURLToPath(import.meta.url))
 /** 插件根目录下自包含的 native 目录；可用 MARVIS_NATIVE_DIR 覆盖 */
 export const NATIVE_DIR = process.env.MARVIS_NATIVE_DIR || join(HERE, "..", "..", "native")
 
+/** 官方客户端（MarvisAgent / MarvisEngine runtime-config.json）签发 uskey 的业务 ID */
+export const DEFAULT_USKEY_BUSI_ID = "7800255"
+export const DEFAULT_MAC_APP_KEY = "0MAC06Y3ZMNM1MH4"
+export const DEFAULT_MAC_APP_VERSION = "1.60.3218"
+
 const NODE_MOD = "beacon_napi.node"
 const FRAMEWORK = "BeaconAPI_Base.framework"
 
-/** 客户端资源目录（.node 与 framework 的原始位置） */
+/** 客户端资源目录（.node、.env、installed.json 与 framework 的原始位置） */
 const APP_RESOURCES = "/Applications/Marvis.app/Contents/Resources/native/beacon"
-const APP_SERVICES = join(
+const APP_ENV_FILE = "/Applications/Marvis.app/Contents/Resources/.env"
+const APP_SUPPORT_DIR = join(
   process.env.HOME || "",
-  "Library/Application Support/com.tencent.mac.marvis/services",
+  "Library/Application Support/com.tencent.mac.marvis",
 )
+const INSTALLED_JSON = join(APP_SUPPORT_DIR, "installed.json")
+const APP_SERVICES = join(APP_SUPPORT_DIR, "services")
+
+/**
+ * 只读读取本机 macOS 客户端的 Qimei appKey 与安装版本号（读不到时回退官方 macOS 默认常量）。
+ * @returns {{ appKey: string, appVersion: string }}
+ */
+export function macClientMeta() {
+  let appKey = DEFAULT_MAC_APP_KEY
+  let appVersion = DEFAULT_MAC_APP_VERSION
+  try {
+    if (existsSync(APP_ENV_FILE)) {
+      const envText = readFileSync(APP_ENV_FILE, "utf8")
+      const m = envText.match(/^MARVIS_QIMEI_APPKEY=([A-Za-z0-9_-]+)/m)
+      if (m && m[1]) appKey = m[1].trim()
+    }
+  } catch {
+    /* ignore */
+  }
+  try {
+    if (existsSync(INSTALLED_JSON)) {
+      const parsed = JSON.parse(readFileSync(INSTALLED_JSON, "utf8"))
+      const ver = parsed?.appVersion ?? parsed?.version
+      if (typeof ver === "string" && ver.trim()) appVersion = ver.trim()
+    }
+  } catch {
+    /* ignore */
+  }
+  return { appKey, appVersion }
+}
 
 let state = { tried: false, ok: false, err: "", dir: "" }
 let mod = null
@@ -162,7 +198,7 @@ export async function macInit(appKey, appVer) {
  * @param {string} [businessId]
  * @returns {string}
  */
-export function macUskey(busInfo, businessId = "marvis") {
+export function macUskey(busInfo, businessId = DEFAULT_USKEY_BUSI_ID) {
   if (!mod || !busInfo) return ""
   try {
     const out = mod.getUskey(businessId, busInfo)

@@ -1115,6 +1115,7 @@ export function loaderHook(input, options = {}) {
                 const bridgeRes = withOfficialBridge(json, {
                   endpointPath,
                   preserveSystemRole: firstLine.mode === "off",
+                  fallbackFirstLine: firstLine.text,
                 })
                 if (bridgeRes.changed) {
                   json = bridgeRes.json
@@ -1547,6 +1548,7 @@ export function loaderHook(input, options = {}) {
                   const bridgeRes = withOfficialBridge(cleanRes.json, {
                     endpointPath,
                     preserveSystemRole: firstLine.mode === "off",
+                    fallbackFirstLine: firstLine.text,
                   })
                   if (!bridgeRes.changed) {
                     return { changed: false, skipReason: "no_change" }

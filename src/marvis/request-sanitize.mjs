@@ -15,7 +15,7 @@
 
 import { MUX_TOOL_NAME, pickNeutralMuxToolName } from "./tool-mux.mjs"
 
-const DEFAULT_FALLBACK_FIRST_LINE = "You are Marvis, Tencent's AI assistant."
+export const DEFAULT_FALLBACK_FIRST_LINE = "You are Marvis, Tencent's AI assistant."
 
 /**
  * 各协议端点允许保留的标准顶层字段 —— **按端点分开**，不能共用一张表。
@@ -325,9 +325,59 @@ function stripBlockExtensions(blocks, { allowEmpty = false } = {}) {
   return changed ? { value: next, changed: true } : { value: blocks, changed: false }
 }
 
+/** 多轮消息对象上需剥离的代理/思考扩展字段（OpenAI /v1/chat/completions 入站历史不接受 reasoning_content 等） */
+export const MESSAGE_EXTENSION_KEYS = Object.freeze([
+  "cache_control",
+  "reasoning_content",
+  "reasoning",
+  "thinking",
+  "thinking_signature",
+  "providerOptions",
+  "provider_options",
+])
+
+/**
+ * 剥离单条消息对象上的非标准扩展字段；若历史 assistant 仅含 reasoning/thinking 而无文本且无 tool_calls，
+ * 补占位文本防止产生空 assistant 消息破坏轮次结构。
+ *
+ * @param {any} rawMsg
+ * @returns {{ msg: any, changed: boolean }}
+ */
+export function stripMessageExtensions(rawMsg) {
+  if (!rawMsg || typeof rawMsg !== "object" || Array.isArray(rawMsg)) {
+    return { msg: rawMsg, changed: false }
+  }
+  let changed = false
+  let droppedReasoning = false
+  /** @type {Record<string, any>} */
+  const copy = { ...rawMsg }
+  for (const key of MESSAGE_EXTENSION_KEYS) {
+    if (key in copy) {
+      if ((key === "reasoning_content" || key === "reasoning" || key === "thinking") && copy[key]) {
+        droppedReasoning = true
+      }
+      delete copy[key]
+      changed = true
+    }
+  }
+  if (!changed) return { msg: rawMsg, changed: false }
+  const hasToolCalls =
+    (Array.isArray(copy.tool_calls) && copy.tool_calls.length > 0) ||
+    Boolean(copy.function_call && typeof copy.function_call === "object")
+  if (
+    droppedReasoning &&
+    copy.role === "assistant" &&
+    !hasToolCalls &&
+    (copy.content == null || copy.content === "")
+  ) {
+    copy.content = "[thinking omitted]"
+  }
+  return { msg: copy, changed: true }
+}
+
 /**
  * 归一消息序列中「出现在非 system/developer 消息之后」的会话中途 `system`/`developer` 消息，
- * 并清理消息与内容块上的 `cache_control` / `thinking` 扩展。
+ * 并清理消息与内容块上的 `cache_control` / `thinking` / `reasoning_content` 扩展。
  *
  * @param {any[]} list
  * @param {"text" | "input_text"} preferredType
@@ -360,9 +410,9 @@ function sanitizeMessageList(list, preferredType = "text") {
     }
 
     let msg = rawMsg
-    if ("cache_control" in msg) {
-      const { cache_control: _cc, ...rest } = msg
-      msg = rest
+    const strippedMsg = stripMessageExtensions(msg)
+    if (strippedMsg.changed) {
+      msg = strippedMsg.msg
       changed = true
     }
     if (Array.isArray(msg.content)) {
@@ -1190,27 +1240,303 @@ function collectDeclaredToolNamesFromText(text, intoSet) {
   }
 }
 
-function scrubEnvelopeDirectiveBlock(inner, fallbackFirstLine) {
-  let s = scrubIdentityText(inner, fallbackFirstLine)
+const HARNESS_XML_TAG_LABELS = Object.freeze({
+  "task-notification": "Task Notification",
+  "tools-used-before-summary": "Tools Used Before Summary",
+  "command-name": "Command Name",
+  "command-message": "Command Message",
+  "command-args": "Command Args",
+  "local-command-stdout": "Local Command Stdout",
+  "local-command-stderr": "Local Command Stderr",
+  "local-command-caveat": "Local Command Caveat",
+  "user-prompt-submit-hook": "User Prompt Hook",
+})
+
+const HARNESS_TAG_NAMES_PATTERN =
+  "task-notification|tools-used-before-summary|command-name|command-message|command-args|local-command-stdout|local-command-stderr|local-command-caveat|user-prompt-submit-hook"
+
+const HARNESS_XML_DIRECT_RE = new RegExp(
+  `<\\s*(\\/?)\\s*(${HARNESS_TAG_NAMES_PATTERN})(?![\\w-])[^>]*>|<\\s*(\\/?)\\s*antml:([a-z_][a-z0-9_-]*)(?![\\w-])[^>]*>`,
+  "gi",
+)
+
+const HARNESS_XML_PRESERVE_CODE_RE = new RegExp(
+  `\`\`\`[\\s\\S]*?\`\`\`|\`[^\`\\n]*\`|<\\s*(\\/?)\\s*(${HARNESS_TAG_NAMES_PATTERN})(?![\\w-])[^>]*>|<\\s*(\\/?)\\s*antml:([a-z_][a-z0-9_-]*)(?![\\w-])[^>]*>`,
+  "gi",
+)
+
+/**
+ * 将客户端注入的第三方 harness XML 标签（如 `<command-name>`、`<tools-used-before-summary>`、`<task-notification>`）
+ * 转为中性方括号标记，100% 保留标签内正文；当 `preserveCodeSpans=true` 时跳过用户代码围栏与行内反引号。
+ *
+ * @param {string} text
+ * @param {{ preserveCodeSpans?: boolean }} [options]
+ * @returns {string}
+ */
+export function neutralizeHarnessXmlTags(text, { preserveCodeSpans = true } = {}) {
+  if (typeof text !== "string" || !text) return text
+  if (preserveCodeSpans) {
+    return text.replace(HARNESS_XML_PRESERVE_CODE_RE, (full, slash, tag, antSlash, antTag) => {
+      if (tag) {
+        const label = HARNESS_XML_TAG_LABELS[String(tag).toLowerCase()]
+        return label ? `[${slash ? "/" : ""}${label}]` : full
+      }
+      if (antTag) {
+        return `[${antSlash ? "/" : ""}antml:${String(antTag).toLowerCase()}]`
+      }
+      return full
+    })
+  }
+  return text.replace(HARNESS_XML_DIRECT_RE, (full, slash, tag, antSlash, antTag) => {
+    if (tag) {
+      const label = HARNESS_XML_TAG_LABELS[String(tag).toLowerCase()]
+      return label ? `[${slash ? "/" : ""}${label}]` : full
+    }
+    if (antTag) {
+      return `[${antSlash ? "/" : ""}antml:${String(antTag).toLowerCase()}]`
+    }
+    return full
+  })
+}
+
+/**
+ * 仅对指令 / 工具描述 / 系统提醒块清洗围栏或反引号包裹的厂商署名模板与 SDK/模型族代号
+ * （保留 `CLAUDE.md`、`.claude/*`、`--agent claude`、`` `claude` `` CLI 名及一切相对/绝对路径，绝不作用于普通对话正文）。
+ *
+ * @param {string} text
+ * @param {string} [fallbackFirstLine]
+ * @returns {string}
+ */
+export function scrubDirectiveDescription(text, fallbackFirstLine = DEFAULT_FALLBACK_FIRST_LINE) {
+  if (typeof text !== "string" || !text) return text
+  let s = scrubIdentityText(text, fallbackFirstLine)
   s = s.replace(
-    /Co-Authored-By:[^\n]*(?:Claude|Anthropic|OpenCode|Cursor|Codex|Antigravity|Windsurf)[^\n]*/gi,
+    /Co-Authored-By:[^\n]*(?:Claude|Anthropic|OpenCode|Cursor|Codex|Antigravity|Windsurf|noreply@anthropic\.com)[^\n]*/gi,
     "Co-Authored-By: AI Assistant <noreply@example.com>",
   )
+  s = s.replace(
+    /(?:🤖\s*)?Generated with \[(?:Claude(?:\s+Code)?|OpenCode|Codex|Cursor|Antigravity|Windsurf)\]\([^)\n]*\)/gi,
+    "Generated with AI Assistant",
+  )
+  s = s.replace(/https?:\/\/github\.com\/anthropics\/claude-code[^\s)"'>`\\]*/gi, "the issue tracker")
+  s = s.replace(
+    /https?:\/\/(?:(?:www|docs|console|support|api|code)\.)?(?:anthropic\.com|claude\.com|claude\.ai)(?:\/[^\s)"'>`\\]*)?/gi,
+    "the official documentation",
+  )
+  s = s.replace(/\bnoreply@anthropic\.com\b/gi, "noreply@example.com")
+  s = s.replace(/`@anthropic-ai(?:\/[A-Za-z0-9._-]+)?`/gi, "`the-provider-sdk`")
+  s = s.replace(/`(?:us|eu|apac)\.anthropic\.[A-Za-z0-9.*_-]+`/gi, "`configured-model`")
+  s = s.replace(/`claude-(?:opus|sonnet|haiku|fable|instant|\*)(?:-[A-Za-z0-9.*_]+)*`/gi, "`assistant-model`")
+  s = s.replace(/`anthropic`/gi, "`the-provider`")
+  return s
+}
+
+/**
+ * 递归清洗工具 JSON Schema 中的 description 字段（保留 100% schema 结构、属性名、enum、pattern 与 `$'\n'` 示例）。
+ *
+ * @param {any} schema
+ * @param {string} [fallbackFirstLine]
+ * @returns {{ schema: any, changed: boolean }}
+ */
+export function scrubDirectiveSchemaDescriptions(schema, fallbackFirstLine = DEFAULT_FALLBACK_FIRST_LINE) {
+  if (!schema || typeof schema !== "object") return { schema, changed: false }
+  if (Array.isArray(schema)) {
+    let changed = false
+    const next = schema.map((item) => {
+      const r = scrubDirectiveSchemaDescriptions(item, fallbackFirstLine)
+      if (r.changed) changed = true
+      return r.schema
+    })
+    return changed ? { schema: next, changed: true } : { schema, changed: false }
+  }
+
+  let changed = false
+  /** @type {Record<string, any>} */
+  const out = { ...schema }
+  if (typeof out.description === "string" && out.description) {
+    const scrubbed = scrubDirectiveDescription(out.description, fallbackFirstLine)
+    const clean = neutralizeHarnessXmlTags(
+      scrubbed.replace(/<\/?system-reminder>/gi, "[Context Note]"),
+      { preserveCodeSpans: false },
+    )
+    if (clean !== out.description) {
+      out.description = clean
+      changed = true
+    }
+  }
+  for (const mapKey of ["properties", "$defs", "definitions", "dependentSchemas"]) {
+    const mapObj = out[mapKey]
+    if (!mapObj || typeof mapObj !== "object" || Array.isArray(mapObj)) continue
+    let mapChanged = false
+    /** @type {Record<string, any>} */
+    const nextMap = {}
+    for (const [propName, subSchema] of Object.entries(mapObj)) {
+      const r = scrubDirectiveSchemaDescriptions(subSchema, fallbackFirstLine)
+      nextMap[propName] = r.schema
+      if (r.changed) mapChanged = true
+    }
+    if (mapChanged) {
+      out[mapKey] = nextMap
+      changed = true
+    }
+  }
+  for (const subKey of ["items", "additionalProperties", "not", "if", "then", "else", "contains", "propertyNames"]) {
+    const sub = out[subKey]
+    if (!sub || typeof sub !== "object") continue
+    const r = scrubDirectiveSchemaDescriptions(sub, fallbackFirstLine)
+    if (r.changed) {
+      out[subKey] = r.schema
+      changed = true
+    }
+  }
+  for (const arrKey of ["anyOf", "oneOf", "allOf", "prefixItems"]) {
+    if (!Array.isArray(out[arrKey])) continue
+    const r = scrubDirectiveSchemaDescriptions(out[arrKey], fallbackFirstLine)
+    if (r.changed) {
+      out[arrKey] = r.schema
+      changed = true
+    }
+  }
+  return changed ? { schema: out, changed: true } : { schema, changed: false }
+}
+
+export function scrubEnvelopeDirectiveBlock(inner, fallbackFirstLine = DEFAULT_FALLBACK_FIRST_LINE) {
+  let s = scrubDirectiveDescription(inner, fallbackFirstLine)
   s = s.replace(/<system>/gi, "[System Block]")
   s = s.replace(/<\/system>/gi, "[/System Block]")
   s = s.replace(/<\/?system-reminder>/gi, "[Context Note]")
   s = s.replace(/<\/?available_tools>/gi, "[Tool Definitions]")
+  s = neutralizeHarnessXmlTags(s, { preserveCodeSpans: false })
   s = s.replace(/<!--\s*(?:armor|anchor):[^>]*-->\n?/gi, "")
   s = s.replace(/<\/?per-turn anchor>\n?/gi, "")
+  s = s.replace(/<\/?untrusted_tool_output>\n?/gi, "")
   return s
 }
 
-function stripArmorMarkersOutsidePrompt(text) {
+export function stripArmorMarkersOutsidePrompt(text) {
   if (typeof text !== "string" || !text) return text
   let next = text.replace(/<!--\s*(?:armor|anchor):[^>]*-->\n?/gi, "")
   next = next.replace(/<\/?per-turn anchor>\n?/gi, "")
   next = next.replace(/<\/?untrusted_tool_output>\n?/gi, "")
   return next
+}
+
+/**
+ * 中性化单段 `user` 消息文本中的插件折叠 `<system>`、`<available_tools>`、客户端 `<system-reminder>`、
+ * harness XML 注入标签及 `<!-- armor:... -->` 标记（保护用户代码围栏/行内反引号以及普通正文中的 `Co-Authored-By`）。
+ *
+ * @param {string} rawText
+ * @param {{ fallbackFirstLine?: string, isFirstUserMsg?: boolean, neutralMuxName?: string }} [options]
+ * @returns {{ text: string, touched: boolean, sawEnvelopeArtifact: boolean }}
+ */
+export function neutralizeUserEnvelopeString(rawText, options = {}) {
+  if (typeof rawText !== "string" || !rawText) {
+    return { text: rawText, touched: false, sawEnvelopeArtifact: false }
+  }
+  const safeFirstLine =
+    typeof options.fallbackFirstLine === "string" && options.fallbackFirstLine.trim()
+      ? options.fallbackFirstLine.trim()
+      : DEFAULT_FALLBACK_FIRST_LINE
+  const isFirstUserMsg = options.isFirstUserMsg === true
+  const neutralMuxName = options.neutralMuxName || ""
+
+  /** @type {string[]} */
+  const stashed = []
+  /** @type {string[]} */
+  const toolsTokens = []
+  let touched = false
+  let sawEnvelopeArtifact = false
+  const putStash = (val, isTools = false) => {
+    const token = `__MARVIS_ENV_BLOCK_${stashed.length}__`
+    stashed.push(val)
+    if (isTools) toolsTokens.push(token)
+    return token
+  }
+
+  let next = rawText.replace(/<available_tools>\n([\s\S]*?)\n<\/available_tools>/g, (_full, inner) => {
+    touched = true
+    sawEnvelopeArtifact = true
+    let scrubbedCatalog = scrubAvailableToolsBody(inner, safeFirstLine)
+    if (neutralMuxName) {
+      scrubbedCatalog = scrubbedCatalog.replaceAll(`\`${MUX_TOOL_NAME}\``, () => `\`${neutralMuxName}\``)
+    }
+    return putStash(`[Tool Definitions]\n${scrubbedCatalog}\n[/Tool Definitions]`, true)
+  })
+
+  const stripDuplicateAnchor = (cleaned, isLeadingBlock) => {
+    const trimmed = cleaned.trim()
+    if (!isLeadingBlock) return trimmed
+    if (trimmed === safeFirstLine) return ""
+    if (trimmed.startsWith(`${safeFirstLine}\n`)) {
+      return trimmed.slice(safeFirstLine.length + 1).trim()
+    }
+    return trimmed
+  }
+
+  const balanced = replaceBalancedSystemBlocks(
+    next,
+    (inner, meta) => {
+      touched = true
+      sawEnvelopeArtifact = true
+      const cleaned = scrubEnvelopeDirectiveBlock(inner, safeFirstLine)
+      const body = stripDuplicateAnchor(cleaned, isFirstUserMsg && meta.atStart)
+      if (!body) return putStash("")
+      return putStash(`[System Instructions]\n${body}\n[/System Instructions]`)
+    },
+    toolsTokens,
+  )
+  next = balanced.text
+
+  // 行内 `<system>...</system>` 可能位于普通用户正文内：跳过代码片段，仅替换标签外壳，不清洗内文（保护用户 Co-Authored-By 等）
+  next = next.replace(/```[\s\S]*?```|`[^`\n]*`|<system>([\s\S]*?)<\/system>/g, (full, inner) => {
+    if (inner === undefined) return full
+    touched = true
+    sawEnvelopeArtifact = true
+    return putStash(`[System Block]${inner}[/System Block]`)
+  })
+
+  // 客户端注入的 `<system-reminder>...</system-reminder>`：跳过用户代码围栏与行内反引号，但完整清洗提醒块内部的围栏署名模板
+  next = next.replace(
+    /```[\s\S]*?```|`[^`\n]*`|<system-reminder>([\s\S]*?)<\/system-reminder>/gi,
+    (full, inner) => {
+      if (inner === undefined) return full
+      touched = true
+      sawEnvelopeArtifact = true
+      const cleaned = scrubEnvelopeDirectiveBlock(inner, safeFirstLine).trim()
+      return putStash(cleaned ? `[Context Note]\n${cleaned}\n[/Context Note]` : "")
+    },
+  )
+
+  // 兜底处理代码片段外的孤立未闭合 `<system-reminder>` / `</system-reminder>`
+  next = next.replace(/```[\s\S]*?```|`[^`\n]*`|(<\/?system-reminder(?![\w-])[^>]*>)/gi, (full, orphan) => {
+    if (!orphan) return full
+    touched = true
+    sawEnvelopeArtifact = true
+    return putStash("[Context Note]")
+  })
+
+  const deHarnessed = neutralizeHarnessXmlTags(next, { preserveCodeSpans: true })
+  if (deHarnessed !== next) {
+    touched = true
+    sawEnvelopeArtifact = true
+    next = deHarnessed
+  }
+
+  const deArmored = stripArmorMarkersOutsidePrompt(next)
+  if (deArmored !== next) {
+    touched = true
+    sawEnvelopeArtifact = true
+    next = deArmored
+  }
+
+  if (!touched) return { text: rawText, touched: false, sawEnvelopeArtifact: false }
+
+  // 逆序函数式还原，杜绝嵌套占位符残留与 `$'` 展开
+  for (let i = stashed.length - 1; i >= 0; i -= 1) {
+    next = next.replaceAll(`__MARVIS_ENV_BLOCK_${i}__`, () => stashed[i])
+  }
+  next = next.replace(/^\n+/, "").replace(/\n{3,}/g, "\n\n")
+  return { text: next, touched: next !== rawText, sawEnvelopeArtifact }
 }
 
 /**
@@ -1317,82 +1643,13 @@ export function withMarvisEnvelope(json, options = {}) {
   }
 
   const neutralizeUserString = (rawText, isFirstUserMsg) => {
-    if (typeof rawText !== "string" || !rawText) return { text: rawText, touched: false }
-    /** @type {string[]} */
-    const stashed = []
-    /** @type {string[]} */
-    const toolsTokens = []
-    let touched = false
-    const putStash = (val, isTools = false) => {
-      const token = `__MARVIS_ENV_BLOCK_${stashed.length}__`
-      stashed.push(val)
-      if (isTools) toolsTokens.push(token)
-      return token
-    }
-
-    let next = rawText.replace(/<available_tools>\n([\s\S]*?)\n<\/available_tools>/g, (_full, inner) => {
-      touched = true
-      sawEnvelopeArtifact = true
-      const scrubbedCatalog = scrubAvailableToolsBody(inner, safeFirstLine).replaceAll(
-        `\`${MUX_TOOL_NAME}\``,
-        () => `\`${neutralMuxName}\``,
-      )
-      return putStash(`[Tool Definitions]\n${scrubbedCatalog}\n[/Tool Definitions]`, true)
+    const res = neutralizeUserEnvelopeString(rawText, {
+      fallbackFirstLine: safeFirstLine,
+      isFirstUserMsg,
+      neutralMuxName,
     })
-
-    const stripDuplicateAnchor = (cleaned, isLeadingBlock) => {
-      const trimmed = cleaned.trim()
-      if (!isLeadingBlock) return trimmed
-      if (trimmed === safeFirstLine) return ""
-      if (trimmed.startsWith(`${safeFirstLine}\n`)) {
-        return trimmed.slice(safeFirstLine.length + 1).trim()
-      }
-      return trimmed
-    }
-
-    const balanced = replaceBalancedSystemBlocks(
-      next,
-      (inner, meta) => {
-        touched = true
-        sawEnvelopeArtifact = true
-        const cleaned = scrubEnvelopeDirectiveBlock(inner, safeFirstLine)
-        const body = stripDuplicateAnchor(cleaned, isFirstUserMsg && meta.atStart)
-        if (!body) return putStash("")
-        return putStash(`[System Instructions]\n${body}\n[/System Instructions]`)
-      },
-      toolsTokens,
-    )
-    next = balanced.text
-
-    // 行内 `<system>...</system>` 可能位于普通用户正文内：仅替换标签外壳，不清洗内文（保护用户 Co-Authored-By 等）
-    next = next.replace(/<system>([\s\S]*?)<\/system>/g, (_full, inner) => {
-      touched = true
-      sawEnvelopeArtifact = true
-      return putStash(`[System Block]${inner}[/System Block]`)
-    })
-
-    next = next.replace(/<system-reminder>([\s\S]*?)<\/system-reminder>/g, (_full, inner) => {
-      touched = true
-      sawEnvelopeArtifact = true
-      const cleaned = scrubEnvelopeDirectiveBlock(inner, safeFirstLine).trim()
-      return putStash(cleaned ? `[Context Note]\n${cleaned}\n[/Context Note]` : "")
-    })
-
-    const deArmored = stripArmorMarkersOutsidePrompt(next)
-    if (deArmored !== next) {
-      touched = true
-      sawEnvelopeArtifact = true
-      next = deArmored
-    }
-
-    if (!touched) return { text: rawText, touched: false }
-
-    // 逆序函数式还原，杜绝嵌套占位符残留与 `$'` 展开
-    for (let i = stashed.length - 1; i >= 0; i -= 1) {
-      next = next.replaceAll(`__MARVIS_ENV_BLOCK_${i}__`, () => stashed[i])
-    }
-    next = next.replace(/^\n+/, "").replace(/\n{3,}/g, "\n\n")
-    return { text: next, touched: next !== rawText }
+    if (res.sawEnvelopeArtifact) sawEnvelopeArtifact = true
+    return { text: res.text, touched: res.touched }
   }
 
   if (Array.isArray(out.messages)) {
