@@ -156,5 +156,81 @@ export function businessHeaders(acct, { query, method = "GET" }) {
   }
 }
 
+/**
+ * `/v1/messages` 轻量通道专用的 `Ual-Access-MarvisExt`（按已验证实测形态：`reqScene: 0`）。
+ * macOS 下 `uskeyOf()` 会使用缓存的 `macClientMeta()`（`bus_id=7800255`, `appKey=0MAC06Y3ZMNM1MH4`, 安装版本）。
+ *
+ * @param {{ guid?: string, openid?: string, loginType?: string }} acct
+ * @param {{ busInfo: string, nonce: string, loginType?: string }} identity
+ * @returns {Promise<string>}
+ */
+export async function v1MessagesExt(acct, identity) {
+  const uskey = await uskeyOf(acct, identity)
+  const qimei = qimei36()
+  return JSON.stringify({
+    ...(qimei ? { qimei36: qimei } : {}),
+    osVersion: process.env.MARVIS_V1MSG_OS_VERSION || "Windows-10-10.0.20348",
+    guid: acct.guid ?? "",
+    uskey,
+    nonce: identity.nonce,
+    reqScene: 0,
+    taskType: "user",
+    clientVersion: process.env.MARVIS_V1MSG_CLIENT_VERSION || "1.60.3800.870",
+    clientPlatform: process.env.MARVIS_V1MSG_CLIENT_PLATFORM || "Windows",
+    clientPlatformVersion: process.env.MARVIS_V1MSG_CLIENT_PLATFORM_VERSION || "1.60.3800.108",
+    isIoa: false,
+  })
+}
+
+/**
+ * `/v1/messages` 轻量通道完整请求头（已验证：`Ual-Access-Login-Type: "6"`、无 `Marvis-Model-Level`、
+ * `reqScene: 0`、`scene: "agent_chat"`、`agentTag: "main"`、非空 `conv_`/`resp_`）。
+ *
+ * @param {{ openid: string, accessToken: string, guid: string, loginType?: string }} acct
+ * @param {{ model: string, conversationId?: string, responseId?: string, nonce?: string }} opts
+ * @returns {Promise<Record<string, string>>}
+ */
+export async function v1MessagesHeaders(acct, opts) {
+  const identity = requestIdentity(acct, {
+    ...opts,
+    scene: "agent_chat",
+    agentTag: "main",
+    loginType: "6",
+  })
+  const ext = await v1MessagesExt(acct, identity)
+  return {
+    Accept: "application/json",
+    "Accept-Encoding": "gzip, deflate, br, zstd",
+    "Content-Type": "application/json",
+    "User-Agent": CLIENT,
+    "X-Stainless-Lang": "python",
+    "X-Stainless-Package-Version": "2.32.0",
+    "X-Stainless-OS": "Windows",
+    "X-Stainless-Arch": "other:amd64",
+    "X-Stainless-Runtime": "CPython",
+    "X-Stainless-Runtime-Version": "3.11.9",
+    "X-Stainless-Async": "async:asyncio",
+    "X-Stainless-Raw-Response": "true",
+    "X-Stainless-Read-Timeout": "600.0",
+    "X-Stainless-Retry-Count": "0",
+    Authorization: "Bearer placeholder",
+    "Ual-Access-Openid": acct.openid,
+    "Ual-Access-Access-Token": acct.accessToken,
+    "Ual-Access-Login-Type": "6",
+    "Ual-Access-Guid": acct.guid ?? "",
+    "Ual-Access-Requestid": identity.responseId,
+    "Marvis-AgentTag": identity.agentTag,
+    "Marvis-Conversation-ID": identity.conversationId,
+    "Marvis-Response-ID": identity.responseId,
+    "Marvis-Scene": identity.scene,
+    "Marvis-Protocol-Version": "1000",
+    "X-Device-GUID": acct.guid ?? "",
+    "Ual-Access-MarvisExt": ext,
+  }
+}
+
 /** 模型网关地址 */
 export const CHAT_URL = `${BASE}/v1/chat/completions`
+
+/** `/v1/messages` 轻量模型网关地址（返回 OpenAI chat.completion JSON） */
+export const MESSAGES_URL = `${BASE}/v1/messages`

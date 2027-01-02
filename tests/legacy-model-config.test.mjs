@@ -143,7 +143,7 @@ test("denylist 与保留共存：混合输入下 kimi 走、app-auto 留", () =>
 // ── 4. 数字 0..7 仍归一真实显示名 ────────────────────────────────
 
 test("旧数字下标 0..7 归一成真实显示名，apiId 保留槽位名", () => {
-  const list = Object.values(defaults)
+  const list = Object.values(defaults).slice(0, 8)
   const user = Object.fromEntries(
     list.map((m, i) => [String(i), { ...m, id: String(i), name: String(i) }]),
   )
@@ -188,12 +188,14 @@ test("mergeModels 输出里 main-auto 只允许出现在 apiId", () => {
   assert.equal(merged["deepseek-v4-1-flash-261017"].apiId, "main-auto", "apiId 才允许是槽位名")
 })
 
-test("staticModels() / providerModels() 仍只有 8 个真实显示模型且 main-auto 不可见", () => {
+test("staticModels() / providerModels() 为 8 个对话模型 + 2 个诚实 /v1/messages 轻量模型，且 main-auto 不可见", () => {
   const statics = staticModels()
   const providers = providerModels()
-  assert.equal(Object.keys(statics).length, 8, "对外静态目录仍是 8 条")
-  assert.equal(Object.keys(providers).length, 8, "provider 模型目录仍是 8 条")
+  assert.equal(Object.keys(statics).length, 10, "对外静态目录 = 8 条对话模型 + 2 条 /v1/messages 轻量模型")
+  assert.equal(Object.keys(providers).length, 10, "provider 模型目录 = 8 条对话模型 + 2 条 /v1/messages 轻量模型")
   assert.deepEqual(Object.keys(statics).sort(), defaultKeys)
+  assert.ok(statics["observation-compress-model"], "应诚实注册 observation-compress-model")
+  assert.ok(statics["qwen-memory-compression-int8"], "应诚实注册 qwen-memory-compression-int8")
 
   for (const [key, model] of [...Object.entries(statics), ...Object.entries(providers)]) {
     assert.notEqual(key, "main-auto")

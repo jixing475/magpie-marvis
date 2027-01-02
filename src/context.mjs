@@ -14,7 +14,7 @@
 export const PROVIDER = "marvis"
 
 /** 当前插件版本（供本地 403 脱敏观测证据标注版本） */
-export const PLUGIN_VERSION = "0.3.9"
+export const PLUGIN_VERSION = "0.3.10"
 
 /** 卡片上显示的供应商名：必须 <中文> <English> */
 export const PROVIDER_NAME = "腾讯 Marvis TENCENT"
@@ -79,6 +79,60 @@ export const REFRESH_LEAD_MS = 5 * 60_000
 
 /** 默认输出上限（Marvis 的 default 槽位写的是 32000） */
 const DEFAULT_OUTPUT = 32_000
+
+/** `/v1/messages` 轻量通道单次请求体 UTF-8 字节上限（上游约 200KB 触发 3000101） */
+export const V1_MESSAGES_TRIM_LIMIT_BYTES = 150_000
+
+/** `observation-compress-model` 带推理消耗，过小的 max_tokens（如 32）会导致正文为空 */
+export const V1_MESSAGES_MIN_REASONING_MAX_TOKENS = 256
+
+/** `/v1/messages` 轻量/压缩模型诚实目录（与 `/v1/chat/completions` 的 TABLE 分离，锁死旧数字别名 0..7） */
+const V1_MESSAGES_TABLE = [
+  [
+    "observation-compress-model",
+    "observation-compress-model",
+    32_000,
+    {
+      reasoning: true,
+      tools: true,
+      vision: false,
+      output: 8_192,
+      minMaxTokens: V1_MESSAGES_MIN_REASONING_MAX_TOKENS,
+      description:
+        "轻量/压缩模型（/v1/messages 通道，约 150KB 请求体上限，支持原生 tools，非 DeepSeek V4.1 / Claude 4.6）",
+    },
+  ],
+  [
+    "qwen-memory-compression-int8",
+    "qwen-memory-compression-int8",
+    32_000,
+    {
+      reasoning: false,
+      tools: false,
+      vision: false,
+      output: 8_192,
+      description:
+        "轻量/压缩模型（/v1/messages 通道，约 150KB 请求体上限，非 DeepSeek V4.1 / Claude 4.6）",
+    },
+  ],
+]
+
+/** 仅限 `/v1/messages` 轻量通道路由的诚实模型 ID 集合 */
+export const V1_MESSAGES_MODEL_IDS = Object.freeze(V1_MESSAGES_TABLE.map(([id]) => id))
+
+const V1_MESSAGES_BY_ID = new Map(
+  V1_MESSAGES_TABLE.map(([slot, name, context, cap]) => [slot, { slot, name, context, ...cap }]),
+)
+
+/** 判断模型 ID 是否属于显式 `/v1/messages` 轻量模型通道 */
+export function isV1MessagesModel(model) {
+  return V1_MESSAGES_BY_ID.has(String(model ?? "").trim())
+}
+
+/** 读取 `/v1/messages` 轻量模型的元数据（未知返回 null） */
+export function v1MessagesModelMeta(model) {
+  return V1_MESSAGES_BY_ID.get(String(model ?? "").trim()) ?? null
+}
 
 /**
  * 静态模型表 —— 没人登录时也能显示。
@@ -335,7 +389,7 @@ function variantsOf(efforts) {
 export function staticModels() {
   /** @type {Record<string, any>} */
   const out = {}
-  for (const [slot, name, context, cap] of TABLE) {
+  for (const [slot, name, context, cap] of [...TABLE, ...V1_MESSAGES_TABLE]) {
     out[name] = {
       id: name,
       apiId: slot,
@@ -349,8 +403,9 @@ export function staticModels() {
       tool_call: Boolean(cap.tools),
       reasoning: Boolean(cap.reasoning),
       ...(cap.reasoning && cap.efforts ? { variants: variantsOf(cap.efforts) } : {}),
-      limit: { context, output: DEFAULT_OUTPUT },
+      limit: { context, output: cap.output ?? DEFAULT_OUTPUT },
       ...(cap.search ? { searches: true } : {}),
+      ...(cap.description ? { description: cap.description } : {}),
     }
   }
   return out
@@ -371,7 +426,7 @@ export function staticModels() {
 export function providerModels() {
   /** @type {Record<string, any>} */
   const out = {}
-  for (const [slot, name, context, cap] of TABLE) {
+  for (const [slot, name, context, cap] of [...TABLE, ...V1_MESSAGES_TABLE]) {
     out[name] = {
       id: name,
       name,
@@ -391,8 +446,9 @@ export function providerModels() {
         output: { text: true },
       },
       ...(cap.reasoning && cap.efforts ? { variants: variantsOf(cap.efforts) } : {}),
-      limit: { context, output: DEFAULT_OUTPUT },
+      limit: { context, output: cap.output ?? DEFAULT_OUTPUT },
       ...(cap.search ? { searches: true } : {}),
+      ...(cap.description ? { description: cap.description } : {}),
     }
   }
   return out

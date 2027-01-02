@@ -21,7 +21,7 @@
 //               腾讯把 framework 放进客户端标准 Frameworks 目录时，可去掉复制逻辑。
 
 import { createRequire } from "node:module"
-import { cpSync, existsSync, mkdirSync, readdirSync, rmSync, statSync } from "node:fs"
+import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync } from "node:fs"
 import { dirname, join } from "node:path"
 import { fileURLToPath } from "node:url"
 
@@ -31,15 +31,77 @@ const HERE = dirname(fileURLToPath(import.meta.url))
 /** 插件根目录下自包含的 native 目录；可用 MARVIS_NATIVE_DIR 覆盖 */
 export const NATIVE_DIR = process.env.MARVIS_NATIVE_DIR || join(HERE, "..", "..", "native")
 
+/** 官方客户端（MarvisAgent / MarvisEngine）签发 uskey 的业务 ID 与 macOS 默认元数据 */
+export const DEFAULT_USKEY_BUSI_ID = "7800255"
+export const DEFAULT_MAC_APP_KEY = "0MAC06Y3ZMNM1MH4"
+export const DEFAULT_MAC_APP_VERSION = "1.60.3218"
+
 const NODE_MOD = "beacon_napi.node"
 const FRAMEWORK = "BeaconAPI_Base.framework"
 
-/** 客户端资源目录（.node 与 framework 的原始位置） */
+/** 客户端资源目录（.node、.env、installed.json 与 framework 的原始位置） */
 const APP_RESOURCES = "/Applications/Marvis.app/Contents/Resources/native/beacon"
-const APP_SERVICES = join(
+const APP_ENV_FILE = "/Applications/Marvis.app/Contents/Resources/.env"
+const APP_SUPPORT_DIR = join(
   process.env.HOME || "",
-  "Library/Application Support/com.tencent.mac.marvis/services",
+  "Library/Application Support/com.tencent.mac.marvis",
 )
+const INSTALLED_JSON = join(APP_SUPPORT_DIR, "installed.json")
+const APP_SERVICES = join(APP_SUPPORT_DIR, "services")
+
+/** @type {{ key: string, value: { appKey: string, appVersion: string } } | null} */
+let metaCache = null
+
+/** 清空 macClientMeta 进程级缓存（单测或客户端升级后重读用） */
+export function resetMacClientMetaCache() {
+  metaCache = null
+}
+
+/**
+ * 只读读取并缓存本机 macOS 客户端的 Qimei appKey 与安装版本号。
+ *   · 进程级缓存：按 `(envPath, installedPath)` 键命中，避免每个请求重复读盘；
+ *   · 支持 `MARVIS_APP_ENV_FILE` / `MARVIS_INSTALLED_JSON` 测试路径覆盖；
+ *   · 非 macOS 且未显式覆盖路径时不探测 macOS 固定路径，直接返回官方默认常量。
+ * @returns {{ appKey: string, appVersion: string }}
+ */
+export function macClientMeta() {
+  const overrideEnv = process.env.MARVIS_APP_ENV_FILE || ""
+  const overrideInstalled = process.env.MARVIS_INSTALLED_JSON || ""
+  const envFile = overrideEnv || (process.platform === "darwin" ? APP_ENV_FILE : "")
+  const installedFile = overrideInstalled || (process.platform === "darwin" ? INSTALLED_JSON : "")
+  const cacheKey = `${envFile}\n${installedFile}`
+  if (metaCache && metaCache.key === cacheKey) {
+    return { ...metaCache.value }
+  }
+
+  let appKey = DEFAULT_MAC_APP_KEY
+  let appVersion = DEFAULT_MAC_APP_VERSION
+  if (envFile) {
+    try {
+      if (existsSync(envFile)) {
+        const envText = readFileSync(envFile, "utf8")
+        const m = envText.match(/^MARVIS_QIMEI_APPKEY=([A-Za-z0-9_-]+)/m)
+        if (m && m[1]) appKey = m[1].trim()
+      }
+    } catch {
+      /* 读取失败回退官方默认 appKey */
+    }
+  }
+  if (installedFile) {
+    try {
+      if (existsSync(installedFile)) {
+        const parsed = JSON.parse(readFileSync(installedFile, "utf8"))
+        const ver = parsed?.appVersion ?? parsed?.version
+        if (typeof ver === "string" && ver.trim()) appVersion = ver.trim()
+      }
+    } catch {
+      /* 读取失败回退官方默认版本号 */
+    }
+  }
+  const value = { appKey, appVersion }
+  metaCache = { key: cacheKey, value }
+  return { ...value }
+}
 
 let state = { tried: false, ok: false, err: "", dir: "" }
 let mod = null
@@ -157,19 +219,29 @@ export async function macInit(appKey, appVer) {
 }
 
 /**
- * 按 bus_info 现签一张 uskey。失败返回空串。
+ * 按 bus_info 现签一张 uskey。失败返回空串并记录 state.err。
  * @param {string} busInfo
  * @param {string} [businessId]
  * @returns {string}
  */
-export function macUskey(busInfo, businessId = "marvis") {
+export function macUskey(busInfo, businessId = DEFAULT_USKEY_BUSI_ID) {
   if (!mod || !busInfo) return ""
   try {
     const out = mod.getUskey(businessId, busInfo)
     const s = out == null ? "" : String(out)
     return s && s !== "null" ? s : ""
-  } catch {
+  } catch (e) {
+    state.err = `getUskey 失败：${e?.name ?? "Error"}: ${e?.message ?? e}`
     return ""
+  }
+}
+
+/** 仅限单测：注入或清空原生模块句柄（传 null 时同时重置 state） */
+export function _setMacModuleForTest(fakeMod) {
+  mod = fakeMod ?? null
+  if (!fakeMod) {
+    initedKey = ""
+    state = { tried: false, ok: false, err: "", dir: "" }
   }
 }
 
