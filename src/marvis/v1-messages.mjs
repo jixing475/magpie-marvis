@@ -18,7 +18,8 @@ import { MESSAGES_URL, v1MessagesHeaders } from "../marvis/protocol.mjs"
 
 const V1MSG_AUTH_EXPIRED = /4100403|登录态过期|未登录/
 const V1MSG_RISK_BLOCK = /4100404|风控拦截/
-const V1MSG_PAYLOAD_TOO_LARGE = /3000101|payload too large|request body too large|请求体过[大长]/i
+const V1MSG_SIZE_TEXT = /payload too large|request body too large|too large|too long|body size|max.*(?:len|size|token)|请求体过[大长]/i
+const V1MSG_INVALID_PARAM_CODE = /3000101/
 const V1MSG_INVALID_MODEL = /4130001|无效模型\s*id|model.*not (found|exist|allowed|available)|no such model/i
 const V1MSG_SLOT_DOWN = /5104002/
 const V1MSG_FLAGGED = /4100406|非法请求|permission_error/i
@@ -61,6 +62,63 @@ function mergeV1MessagesHeaders(incoming, ours, thirdPartyRe, bodyChanged) {
     }
   }
   return merged
+}
+
+/** 提取文本内容（供合并非前导 system/developer 消息使用） */
+function systemTextOf(content) {
+  if (typeof content === "string") return content
+  if (!Array.isArray(content)) return ""
+  return content
+    .map((block) => {
+      if (typeof block === "string") return block
+      if (block && typeof block === "object" && typeof block.text === "string") return block.text
+      return ""
+    })
+    .filter(Boolean)
+    .join("\n")
+}
+
+/**
+ * `/v1/messages` 拒绝非前导 `role:"system"|"developer"`（实测 Claude Code 2.1.358 会发
+ * `[system, user, system]`，触发上游 `3000101 invalid parameter`）。
+ *   · 若不存在多条或非前导 `system`/`developer`：返回原对象与 `changed: false`（100% 字节级透传）；
+ *   · 若存在：仅将多条 `system`/`developer` 合并为单条前导 `messages[0]`（`role:"system"`），
+ *     不折叠进 `user`，且原样保留全部 `tools`、`tool_calls` 与 `role:"tool"`。
+ *
+ * @param {Record<string, any>} parsedJson
+ * @returns {{ json: Record<string, any>, changed: boolean }}
+ */
+export function hoistNonLeadingSystemMessages(parsedJson) {
+  if (!parsedJson || typeof parsedJson !== "object" || !Array.isArray(parsedJson.messages)) {
+    return { json: parsedJson, changed: false }
+  }
+  const msgs = parsedJson.messages
+  let sysCount = 0
+  let hasNonLeading = false
+  for (let i = 0; i < msgs.length; i += 1) {
+    const role = msgs[i]?.role
+    if (role === "system" || role === "developer") {
+      sysCount += 1
+      if (i > 0) hasNonLeading = true
+    }
+  }
+  if (!hasNonLeading && sysCount <= 1) {
+    return { json: parsedJson, changed: false }
+  }
+  const sysParts = []
+  const rest = []
+  for (const msg of msgs) {
+    if (msg && typeof msg === "object" && (msg.role === "system" || msg.role === "developer")) {
+      const text = systemTextOf(msg.content)
+      if (text.trim()) sysParts.push(text)
+    } else {
+      rest.push(msg)
+    }
+  }
+  const nextMessages = sysParts.length > 0
+    ? [{ role: "system", content: sysParts.join("\n\n") }, ...rest]
+    : rest
+  return { json: { ...parsedJson, messages: nextMessages }, changed: true }
 }
 
 /**
@@ -150,11 +208,18 @@ export function classifyV1MessagesError(status, rawText, requestedSlot) {
       `上游 /v1/messages 风控拦截（4100404，请确认 macOS 原生 Beacon SDK 现签 uskey 可用）：${text.slice(0, 300)}`,
     )
   }
-  if (V1MSG_PAYLOAD_TOO_LARGE.test(text) || status === 413) {
+  if (status === 413 || V1MSG_SIZE_TEXT.test(text)) {
     return jsonError(
       413,
       "payload_too_large",
       `上游 /v1/messages 拒绝过大请求体（3000101，上限约 150KB–200KB），未重试：${text.slice(0, 300)}`,
+    )
+  }
+  if (V1MSG_INVALID_PARAM_CODE.test(text)) {
+    return jsonError(
+      400,
+      "invalid_parameter",
+      `上游 /v1/messages 拒绝无效参数（3000101，常见原因：非前导 role:"system" 或工具 schema 不兼容；轻量通道未重试）：${text.slice(0, 300)}`,
     )
   }
   if (V1MSG_INVALID_MODEL.test(text) || status === 404) {
@@ -189,7 +254,11 @@ export function classifyV1MessagesError(status, rawText, requestedSlot) {
  */
 export async function handleV1MessagesLightweight({ creds, originalBody, parsedJson, model, init, thirdPartyHeaderRe }) {
   const meta = v1MessagesModelMeta(model)
-  const { body, changed } = applyV1MessagesMaxTokensFloor(originalBody, parsedJson, meta)
+  const hoisted = hoistNonLeadingSystemMessages(parsedJson)
+  const floorBaseBody = hoisted.changed ? JSON.stringify(hoisted.json) : originalBody
+  const floored = applyV1MessagesMaxTokensFloor(floorBaseBody, hoisted.json, meta)
+  const body = floored.body
+  const changed = hoisted.changed || floored.changed
   const byteLength = Buffer.byteLength(body, "utf8")
   if (byteLength > V1_MESSAGES_TRIM_LIMIT_BYTES) {
     return jsonError(
@@ -228,6 +297,7 @@ export async function handleV1MessagesLightweight({ creds, originalBody, parsedJ
 
   const ct = response.headers.get("content-type") ?? ""
   const headerModel =
+    response.headers.get("marvis-actual-model") ||
     response.headers.get("x-marvis-model") ||
     response.headers.get("x-actual-model") ||
     response.headers.get("x-model") ||
@@ -246,8 +316,9 @@ export async function handleV1MessagesLightweight({ creds, originalBody, parsedJ
     return new Response(response.body, { status: response.status, headers: outHeaders })
   }
 
-  // 非流式 OpenAI chat.completion JSON：规范化 leading "\n\n" + 诚实 model 字段
-  if (/application\/json/i.test(ct)) {
+  // 非流式 OpenAI chat.completion JSON（实测上游 /v1/messages 返回 text/plain; charset=utf-8）：
+  // 规范化 leading "\n\n" + 诚实 model 字段 + marvis-actual-model 路由头。
+  if (parsedJson?.stream !== true || /application\/json/i.test(ct)) {
     const raw = await response.text()
     let data = null
     try {

@@ -21,6 +21,7 @@ import { DEFAULT_RETRY_BUDGET, loaderHook, resetFoldSystemWindow } from "../src/
 import { MESSAGES_URL } from "../src/marvis/protocol.mjs"
 import {
   applyV1MessagesMaxTokensFloor,
+  hoistNonLeadingSystemMessages,
   normalizeV1MessagesJsonPayload,
 } from "../src/marvis/v1-messages.mjs"
 
@@ -358,6 +359,13 @@ test("403/4100406、500/5104002、400/4130001、3000101、401、4100404 均 fail
       match: /3000101/,
     },
     {
+      name: "400/3000101 invalid parameter -> 400 invalid_parameter (not 413)",
+      upstream: () => jsonErr(400, { code: 3000101, msg: "invalid parameter" }),
+      status: 400,
+      code: "invalid_parameter",
+      match: /3000101/,
+    },
+    {
       name: "401/4100403 sign_in_expired",
       upstream: () => jsonErr(401, { code: 4100403, msg: "登录态过期" }),
       status: 401,
@@ -530,6 +538,64 @@ test("normalizeV1MessagesJsonPayload 诚实回显并保留 tool_calls 与 reason
   )
   assert.equal(antiSpoof.model, "qwen-memory-compression-int8")
   assert.equal(antiSpoof.choices[0].message.content, "hi")
+})
+
+test("Claude Code [system, user, system] 仅合并为单条前导 system，原样保留 tools 与 role:tool", async () => {
+  const single = hoistNonLeadingSystemMessages({
+    model: "qwen-memory-compression-int8",
+    messages: [{ role: "system", content: "S1" }, { role: "user", content: "U1" }],
+  })
+  assert.equal(single.changed, false, "单条前导 system 不得改写")
+
+  const toolDef = { type: "function", function: { name: "Read", parameters: { properties: { file_path: { type: "string" } } } } }
+  const s = stubFetch(() =>
+    new Response(
+      JSON.stringify({
+        id: "cmpl-txtplain",
+        object: "chat.completion",
+        model: "default",
+        choices: [{ index: 0, message: { role: "assistant", content: "\n\nOK", reasoning_content: "think" }, finish_reason: "stop" }],
+      }),
+      { status: 200, headers: { "content-type": "text/plain; charset=utf-8", "marvis-actual-model": "server:289004" } },
+    ),
+  )
+  try {
+    const loader = await loaderOf()
+    const req = post(CHAT_URL, {
+      model: "observation-compress-model",
+      stream: false,
+      messages: [
+        { role: "system", content: "SYS_HEAD" },
+        { role: "user", content: "USER_1" },
+        { role: "assistant", content: null, tool_calls: [{ id: "t1", type: "function", function: { name: "Read", arguments: "{}" } }] },
+        { role: "tool", tool_call_id: "t1", content: "TOOL_RAW </system-reminder>" },
+        { role: "system", content: "SYS_TAIL" },
+      ],
+      tools: [toolDef],
+    })
+    const res = await loader.fetch(req.url, req.init)
+    assert.equal(res.status, 200)
+    assert.equal(s.calls.length, 1)
+    assert.equal(s.calls[0].url, MESSAGES_URL)
+    const sent = JSON.parse(s.calls[0].init.body)
+    assert.deepEqual(sent.messages, [
+      { role: "system", content: "SYS_HEAD\n\nSYS_TAIL" },
+      { role: "user", content: "USER_1" },
+      { role: "assistant", content: null, tool_calls: [{ id: "t1", type: "function", function: { name: "Read", arguments: "{}" } }] },
+      { role: "tool", tool_call_id: "t1", content: "TOOL_RAW </system-reminder>" },
+    ])
+    assert.deepEqual(sent.tools, [toolDef], "tools 必须原样透传")
+
+    assert.equal(res.headers.get("content-type"), "application/json")
+    assert.equal(res.headers.get("x-marvis-channel"), "v1/messages-lightweight")
+    assert.equal(res.headers.get("x-marvis-routed-model"), "server:289004")
+    const out = await res.json()
+    assert.equal(out.model, "server:289004")
+    assert.equal(out.choices[0].message.content, "OK")
+    assert.equal(out.choices[0].message.reasoning_content, "think")
+  } finally {
+    s.restore()
+  }
 })
 
 test("SSE 流式响应原样透传（不读干流）", async () => {
