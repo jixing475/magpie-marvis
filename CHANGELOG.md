@@ -3,6 +3,18 @@
 > 每个版本一节，**一条一行**，说用户能感知的变化。
 > 格式与规矩见 [UPDATING.md](./UPDATING.md)。
 
+## 0.3.10 — 2027-01-02
+
+**增（新增诚实命名的 `/v1/messages` 轻量/压缩模型通道，并对齐 macOS Beacon `bus_id=7800255`；零破坏性账户/路由改动）**
+
+- 新增 `src/marvis/v1-messages.mjs` 与 `v1MessagesHeaders()`：诚实注册两个在被风控标记（半黑）账号上实测 HTTP `200` 的轻量/压缩模型 `observation-compress-model`（`server:289004`，支持推理与原生工具）与 `qwen-memory-compression-int8`（`server:291489`，无推理），明确标注其 `/v1/messages` 通道属性与 ~150KB 上限，**绝不冒充** `deepseek-v4.1-flash-external` 或 `claude-4-6-sonnet`
+- `/v1/messages` 轻量通道直发已验证 OAuth 请求头（`Ual-Access-Login-Type: "6"`、无 `Marvis-Model-Level`、`reqScene: 0`、`scene: "agent_chat"`、`agentTag: "main"`、非空 `conv_`/`resp_`），**字节级原样透传**原生 `tools` 与 `role:"tool"`，不触发 `L0..L5c` 文本桥接或折叠改写，也不污染 `/v1/chat/completions` 30 分钟粘性窗口与 `DEFAULT_RETRY_BUDGET = 8` 预算
+- 新增本地 `150,000` 字节 UTF-8 请求体上限（fail-closed 返回 HTTP `413` / `payload_too_large`，拒绝静默截断系统指令或 `tool_result`）；对 `403/4100406`（`account_flagged`）、`500/5104002`（`upstream_slot_down`）、`400/4130001`（`404 model_unavailable`）、`3000101`（按文案区分 `413 payload_too_large` 与 `400 invalid_parameter`）做 fail-fast 分类返回且不重试
+- 实测兼容（Claude Code 2.1.358 真实 `claude -p` 探针）：若请求含多条或非前导 `role:"system"|"developer"`（如 `[system, user, system]` 会触发上游 `3000101 invalid parameter`），仅将其合并为单条前导 `messages[0]`（`role:"system"`），不折叠进 `user`、不改 `tools` / `role:"tool"`；单条前导 `system` 时仍字节级原样透传；非流式响应兼容上游实际返回的 `content-type: text/plain; charset=utf-8` 并读取 `marvis-actual-model` 头
+- 对 `observation-compress-model` 极小 `max_tokens` / `max_completion_tokens`（`< 256`）抬高下限至 `256`（不缩减大预算、不改动未传或非推理模型）；非流式 OpenAI `chat.completion` JSON 剥离正文前多余纯换行 `"\n\n"`、保留 `reasoning_content` 与 `tool_calls`、诚实回显真实模型名（屏蔽任何 `claude-`/`deepseek-` 冒充名），SSE 流式响应原样透出
+- 对齐 macOS 原生 Beacon `uskey` 默认业务 ID（`bus_id="7800255"`、`appKey="0MAC06Y3ZMNM1MH4"`、安装版本，支持 `MARVIS_USKEY_BUSI_ID` 覆盖），为 `macClientMeta()` 增加进程级缓存与测试路径覆盖环境变量（`MARVIS_APP_ENV_FILE` / `MARVIS_INSTALLED_JSON`，非 macOS 不探测固定路径），并在 `macUskey()` 异常分支记录 `state.err`；Windows C 桥、`TABLE` / `MODEL_ALIASES`（8 条）、`forbidden-evidence.mjs` 与 `/v1/chat/completions` 行为全部保持不变
+- 安全边界：不含 `clearLegacyAccountsOnce()`、`applySessionDefaults()`（`MAGPIE_EXE`）、NAS 提取密钥或任何闭源提示词模板
+
 ## 0.3.9 — 2027-01-01
 
 **修（应对 2027-01-01 上游双新规：`messages[0]` 官方桌面前缀 + 拒绝非空 `tools`，新增 `L5c_official_bridge` 与 round-2 安全/解析加固）**

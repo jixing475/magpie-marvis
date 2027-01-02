@@ -10,8 +10,19 @@
 //   会从 403 风控变成 401 登录态过期。那套只用于 /v3/*。
 
 import { createHash } from "node:crypto"
-import { BASE_V1, DEFAULT_MODEL, DISPLAY_BY_SLOT, PROVIDER, PLUGIN_VERSION, canonicalModelId, isUnavailableModel, FIRST_LINE_OPTION_KEY } from "../context.mjs"
+import {
+  BASE_V1,
+  DEFAULT_MODEL,
+  DISPLAY_BY_SLOT,
+  PROVIDER,
+  PLUGIN_VERSION,
+  canonicalModelId,
+  isUnavailableModel,
+  isV1MessagesModel,
+  FIRST_LINE_OPTION_KEY,
+} from "../context.mjs"
 import { llmHeaders } from "../marvis/protocol.mjs"
+import { handleV1MessagesLightweight } from "../marvis/v1-messages.mjs"
 import { normalizeTools } from "../marvis/tool-schema.mjs"
 import { withToolsMultiplexed, unwrapMultiplexedResponse } from "../marvis/tool-mux.mjs"
 import { withOfficialBridge, unwrapBridgedResponse } from "../marvis/tool-bridge.mjs"
@@ -1044,6 +1055,18 @@ export function loaderHook(input, options = {}) {
             if (hasModelId(json.model) && isUnavailableModel(json.model)) {
               // 明确不可用名单（当前只有 kimi-k2.5）：本地挡掉，不出网、不 fallback。
               unavailableModel = String(json.model)
+            }
+            if (unavailableModel === null && isV1MessagesModel(windowModel)) {
+              // 显式 `/v1/messages` 轻量模型：直走专用通道（native tools 与 role:"tool" 原样透传，
+              // 150KB 本地 fail-closed，零 L0..L5c 改写与重试，不碰粘性窗口与重试预算）。
+              return handleV1MessagesLightweight({
+                creds,
+                originalBody,
+                parsedJson: json,
+                model: windowModel,
+                init,
+                thirdPartyHeaderRe: THIRD_PARTY_CLIENT_HEADER,
+              })
             }
             if (unavailableModel === null) {
               // Marvis 要求每个工具 parameters 显式 type:"object"；
