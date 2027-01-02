@@ -624,6 +624,203 @@ test("SSE 流式响应原样透传（不读干流）", async () => {
   }
 })
 
+test("B1: 未分类 502 与 200 非 JSON 响应读取文本后剥离 content-encoding 与 content-length", async () => {
+  const s502 = stubFetch(
+    () =>
+      new Response("bad gateway body", {
+        status: 502,
+        headers: {
+          "content-type": "text/plain",
+          "content-encoding": "gzip",
+          "content-length": "99",
+        },
+      }),
+  )
+  try {
+    const loader = await loaderOf()
+    const req = post(CHAT_URL, { model: "qwen-memory-compression-int8", stream: false, messages: [{ role: "user", content: "hi" }] })
+    const res = await loader.fetch(req.url, req.init)
+    assert.equal(res.status, 502)
+    assert.equal(res.headers.get("content-encoding"), null)
+    assert.equal(res.headers.get("content-length"), null)
+    assert.equal(await res.text(), "bad gateway body")
+  } finally {
+    s502.restore()
+  }
+
+  const s200 = stubFetch(
+    () =>
+      new Response("plain nonjson", {
+        status: 200,
+        headers: {
+          "content-type": "text/plain",
+          "content-encoding": "gzip",
+          "content-length": "12",
+        },
+      }),
+  )
+  try {
+    const loader = await loaderOf()
+    const req = post(CHAT_URL, { model: "qwen-memory-compression-int8", stream: false, messages: [{ role: "user", content: "hi" }] })
+    const res = await loader.fetch(req.url, req.init)
+    assert.equal(res.status, 200)
+    assert.equal(res.headers.get("content-encoding"), null)
+    assert.equal(res.headers.get("content-length"), null)
+    assert.equal(await res.text(), "plain nonjson")
+  } finally {
+    s200.restore()
+  }
+})
+
+test("B2: resolveTruthfulModel 拦截非法头字符与全部旗舰 TABLE 模型/前缀，绝不抛 TypeError", async () => {
+  const badCandidates = [
+    "ok\r\nX-Injected: evil",
+    "模型-内部名",
+    "\u0000x",
+    "gpt-5.4-2026-03-05",
+    "hy3",
+    "HY-Vision-2.0-instruct",
+    "main-auto",
+    "claude-4-6-sonnet",
+    "deepseek-v4.1-flash-external",
+    "gpt-5.4",
+  ]
+  for (const candidate of badCandidates) {
+    const norm = normalizeV1MessagesJsonPayload(
+      { model: candidate, choices: [{ message: { role: "assistant", content: "ok" } }] },
+      "observation-compress-model",
+      candidate,
+    )
+    assert.equal(norm.model, "observation-compress-model", `应拒绝回显 ${JSON.stringify(candidate)}`)
+  }
+
+  // 端到端通过 loader.fetch 验证恶意模型名不会让 Headers.set 抛 TypeError
+  const s = stubFetch(
+    () =>
+      new Response(
+        JSON.stringify({
+          model: "模型-内部名",
+          choices: [{ message: { role: "assistant", content: "ok" } }],
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      ),
+  )
+  try {
+    const loader = await loaderOf()
+    const req = post(CHAT_URL, { model: "qwen-memory-compression-int8", stream: false, messages: [{ role: "user", content: "hi" }] })
+    const res = await loader.fetch(req.url, req.init)
+    assert.equal(res.status, 200)
+    assert.equal(res.headers.get("x-marvis-routed-model"), "qwen-memory-compression-int8")
+    assert.equal((await res.json()).model, "qwen-memory-compression-int8")
+  } finally {
+    s.restore()
+  }
+})
+
+test("B3: 403/4100406 等错误分支强制走 redactDiagnosticText，零凭据与提示词泄漏", async () => {
+  const s = stubFetch(() =>
+    jsonErr(403, {
+      code: 4100406,
+      msg: "非法请求 token=mv_secret_1234567890 sk-ant-api03-SECRET999 <system-reminder>private prompt</system-reminder>",
+    }),
+  )
+  try {
+    const loader = await loaderOf()
+    const req = post(CHAT_URL, { model: "observation-compress-model", stream: false, messages: [{ role: "user", content: "hi" }] })
+    const res = await loader.fetch(req.url, req.init)
+    assert.equal(res.status, 403)
+    const err = await res.json()
+    assert.equal(err.error.code, "account_flagged")
+    assert.equal(err.error.message.includes("mv_secret_1234567890"), false)
+    assert.equal(err.error.message.includes("sk-ant-api03-SECRET999"), false)
+    assert.equal(err.error.message.includes("private prompt"), false)
+    assert.match(err.error.message, /REDACTED/)
+  } finally {
+    s.restore()
+  }
+})
+
+test("P2-1a: HTTP 200 业务错误 JSON（非零 code 且无 choices）必须走错误分类而非 200 OK", async () => {
+  const s = stubFetch(() => jsonOk({ code: 3000101, msg: "invalid parameter" }))
+  try {
+    const loader = await loaderOf()
+    const req = post(CHAT_URL, { model: "qwen-memory-compression-int8", stream: false, messages: [{ role: "user", content: "hi" }] })
+    const res = await loader.fetch(req.url, req.init)
+    assert.equal(res.status, 400)
+    const err = await res.json()
+    assert.equal(err.error.code, "invalid_parameter")
+  } finally {
+    s.restore()
+  }
+})
+
+test("P2-1b: SSE 分支不读流，校正 spoofed marvis-actual-model 并设置 x-marvis-routed-model（保留 encoding/length）", async () => {
+  const stream = new ReadableStream({
+    start(controller) {
+      controller.enqueue(new TextEncoder().encode('data: {"choices":[{"delta":{"content":"OK"}}]}\n\ndata: [DONE]\n\n'))
+      controller.close()
+    },
+  })
+  const s = stubFetch(
+    () =>
+      new Response(stream, {
+        status: 200,
+        headers: {
+          "content-type": "text/event-stream; charset=utf-8",
+          "marvis-actual-model": "claude-4-6-sonnet",
+          "content-encoding": "gzip",
+          "content-length": "77",
+        },
+      }),
+  )
+  try {
+    const loader = await loaderOf()
+    const req = post(CHAT_URL, { model: "qwen-memory-compression-int8", stream: true, messages: [{ role: "user", content: "hi" }] })
+    const res = await loader.fetch(req.url, req.init)
+    assert.equal(res.status, 200)
+    assert.equal(res.body, stream)
+    assert.equal(res.headers.get("marvis-actual-model"), "qwen-memory-compression-int8")
+    assert.equal(res.headers.get("x-marvis-routed-model"), "qwen-memory-compression-int8")
+    assert.equal(res.headers.get("content-encoding"), "gzip")
+    assert.equal(res.headers.get("content-length"), "77")
+  } finally {
+    s.restore()
+  }
+})
+
+test("P2-2: 带首尾空白的模型 ID 出站前归一为 meta.slot 并剥离旧 content-length", async () => {
+  const s = stubFetch(() => jsonOk({ model: "qwen-memory-compression-int8", choices: [] }))
+  try {
+    const loader = await loaderOf()
+    const body = JSON.stringify({ model: " qwen-memory-compression-int8 ", stream: false, messages: [{ role: "user", content: "hi" }] })
+    const res = await loader.fetch(CHAT_URL, {
+      method: "POST",
+      headers: { "content-type": "application/json", "content-length": String(body.length) },
+      body,
+    })
+    assert.equal(res.status, 200)
+    assert.equal(JSON.parse(s.calls[0].init.body).model, "qwen-memory-compression-int8")
+    assert.equal(s.calls[0].init.headers["content-length"], undefined)
+  } finally {
+    s.restore()
+  }
+})
+
+test("P2-3: 单独前导 [developer, user] 也会归一为 [system, user]", () => {
+  const res = hoistNonLeadingSystemMessages({
+    model: "qwen-memory-compression-int8",
+    messages: [
+      { role: "developer", content: "DEV_RULES" },
+      { role: "user", content: "U1" },
+    ],
+  })
+  assert.equal(res.changed, true)
+  assert.deepEqual(res.json.messages, [
+    { role: "system", content: "DEV_RULES" },
+    { role: "user", content: "U1" },
+  ])
+})
+
 // ── 8. 安全红线静态锁 ──────────────────────────────────────────────
 
 test("源码零破坏性账户清理、MAGPIE_EXE 或 NAS 密钥，且 DEFAULT_RETRY_BUDGET 仍为 8", () => {

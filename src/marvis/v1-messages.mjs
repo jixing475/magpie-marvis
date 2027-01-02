@@ -11,10 +11,12 @@
 //     不走 L0..L5c、不无限重试。
 
 import {
+  DISPLAY_BY_SLOT,
   V1_MESSAGES_TRIM_LIMIT_BYTES,
   v1MessagesModelMeta,
 } from "../context.mjs"
 import { MESSAGES_URL, v1MessagesHeaders } from "../marvis/protocol.mjs"
+import { redactDiagnosticText } from "./forbidden-evidence.mjs"
 
 const V1MSG_AUTH_EXPIRED = /4100403|登录态过期|未登录/
 const V1MSG_RISK_BLOCK = /4100404|风控拦截/
@@ -24,8 +26,25 @@ const V1MSG_INVALID_MODEL = /4130001|无效模型\s*id|model.*not (found|exist|a
 const V1MSG_SLOT_DOWN = /5104002/
 const V1MSG_FLAGGED = /4100406|非法请求|permission_error/i
 
-/** 已知 `/v1/chat/completions` 大模型名 —— 若上游异常回显绝不冒充成这些模型 */
-const FORBIDDEN_SPOOF_RE = /^(?:claude-|deepseek-)/i
+/** 仅允许安全 ASCII 模型标识写入响应体与 HTTP 响应头，防 CR/LF/NUL/非 ASCII 触发 Headers.set TypeError */
+const SAFE_MODEL_ID_RE = /^[A-Za-z0-9._:/-]{1,128}$/
+
+/** 已知 `/v1/chat/completions` 大模型前缀与 TABLE 全量槽位/显示名 —— 严禁在轻量通道冒充回显 */
+const FORBIDDEN_SPOOF_RE = /^(?:claude-|deepseek-|gpt-)/i
+const FORBIDDEN_SPOOF_IDS = new Set(
+  Object.entries(DISPLAY_BY_SLOT)
+    .flatMap(([slot, display]) => [slot, display])
+    .map((id) => String(id).trim().toLowerCase())
+    .filter(Boolean),
+)
+
+/** 在消费完 `.text()` 后重建响应头并移除已失效的 `content-length` / `content-encoding` */
+function headersWithoutDecodedBodyMeta(sourceHeaders) {
+  const outHeaders = new Headers(sourceHeaders)
+  outHeaders.delete("content-length")
+  outHeaders.delete("content-encoding")
+  return outHeaders
+}
 
 function jsonError(status, code, message, headers = {}) {
   return new Response(JSON.stringify({ error: { type: "upstream_error", code, message } }), {
@@ -94,15 +113,15 @@ export function hoistNonLeadingSystemMessages(parsedJson) {
   }
   const msgs = parsedJson.messages
   let sysCount = 0
-  let hasNonLeading = false
+  let needsRewrite = false
   for (let i = 0; i < msgs.length; i += 1) {
     const role = msgs[i]?.role
     if (role === "system" || role === "developer") {
       sysCount += 1
-      if (i > 0) hasNonLeading = true
+      if (i > 0 || role === "developer") needsRewrite = true
     }
   }
-  if (!hasNonLeading && sysCount <= 1) {
+  if (!needsRewrite && sysCount <= 1) {
     return { json: parsedJson, changed: false }
   }
   const sysParts = []
@@ -123,7 +142,9 @@ export function hoistNonLeadingSystemMessages(parsedJson) {
 
 /**
  * 仅对显式声明了 `minMaxTokens` 的推理轻量模型（`observation-compress-model`）抬高极小预算（如 `< 256`）。
- * 绝不缩减调用方传入的大预算，也不改动已满足下限或未传入的请求体。
+ * 权衡说明：极小探测值（如 `max_tokens: 1`）会被抬升到 `256`，避免内部推理 token 耗尽预算导致正文为空；
+ * `undefined` 与 `>= 256` 的大预算原样保持不变；若已显式传入 `max_tokens` 则不改动 `max_completion_tokens`，
+ * 若仅传入 `max_completion_tokens` 且 `>= 256` 则原样保留。
  *
  * @param {string} originalBody
  * @param {Record<string, any>} parsedJson
@@ -153,13 +174,15 @@ export function applyV1MessagesMaxTokensFloor(originalBody, parsedJson, meta) {
   return { body: originalBody, changed: false }
 }
 
-/** 选出诚实模型名：优先上游响应/头中的真实内部名，绝不冒充 Claude / DeepSeek */
+/** 选出诚实且头安全的模型名：拒绝 CR/LF/NUL/非 ASCII，且屏蔽全部旗舰前缀与 TABLE 槽位/显示名 */
 function resolveTruthfulModel(dataModel, headerModel, requestedSlot) {
   for (const candidate of [dataModel, headerModel]) {
     if (typeof candidate !== "string") continue
+    if (/[\r\n\0]/.test(candidate)) continue
     const trimmed = candidate.trim()
     if (!trimmed || trimmed === "default") continue
-    if (FORBIDDEN_SPOOF_RE.test(trimmed)) continue
+    if (!SAFE_MODEL_ID_RE.test(trimmed)) continue
+    if (FORBIDDEN_SPOOF_RE.test(trimmed) || FORBIDDEN_SPOOF_IDS.has(trimmed.toLowerCase())) continue
     return trimmed
   }
   return requestedSlot
@@ -193,9 +216,10 @@ export function normalizeV1MessagesJsonPayload(data, requestedSlot, headerModel 
   return out
 }
 
-/** 对 `/v1/messages` 非 2xx 响应做 fail-fast 错误分类（不重试、不走 L0..L5c） */
+/** 对 `/v1/messages` 非 2xx 或业务错误体做 fail-fast 错误分类与强脱敏（不重试、不走 L0..L5c） */
 export function classifyV1MessagesError(status, rawText, requestedSlot) {
   const text = typeof rawText === "string" ? rawText : ""
+  const safeSnippet = redactDiagnosticText(text, 240)
   if (status === 401 || V1MSG_AUTH_EXPIRED.test(text)) {
     return jsonError(401, "sign_in_expired", "Marvis 登录态已过期，请重新登录。", {
       "X-Magpie-Sign-In": "expired",
@@ -205,42 +229,42 @@ export function classifyV1MessagesError(status, rawText, requestedSlot) {
     return jsonError(
       503,
       "risk_blocked",
-      `上游 /v1/messages 风控拦截（4100404，请确认 macOS 原生 Beacon SDK 现签 uskey 可用）：${text.slice(0, 300)}`,
+      `上游 /v1/messages 风控拦截（4100404，请确认 macOS 原生 Beacon SDK 现签 uskey 可用）：${safeSnippet}`,
     )
   }
   if (status === 413 || V1MSG_SIZE_TEXT.test(text)) {
     return jsonError(
       413,
       "payload_too_large",
-      `上游 /v1/messages 拒绝过大请求体（3000101，上限约 150KB–200KB），未重试：${text.slice(0, 300)}`,
+      `上游 /v1/messages 拒绝过大请求体（3000101，上限约 150KB–200KB），未重试：${safeSnippet}`,
     )
   }
   if (V1MSG_INVALID_PARAM_CODE.test(text)) {
     return jsonError(
       400,
       "invalid_parameter",
-      `上游 /v1/messages 拒绝无效参数（3000101，常见原因：非前导 role:"system" 或工具 schema 不兼容；轻量通道未重试）：${text.slice(0, 300)}`,
+      `上游 /v1/messages 拒绝无效参数（3000101，常见原因：非前导 role:"system" 或工具 schema 不兼容；轻量通道未重试）：${safeSnippet}`,
     )
   }
   if (V1MSG_INVALID_MODEL.test(text) || status === 404) {
     return jsonError(
       404,
       "model_unavailable",
-      `模型「${requestedSlot}」在 /v1/messages 通道无效或不可用（4130001），已快速失败且未重试：${text.slice(0, 300)}`,
+      `模型「${requestedSlot}」在 /v1/messages 通道无效或不可用（4130001），已快速失败且未重试：${safeSnippet}`,
     )
   }
   if (status === 403 && V1MSG_FLAGGED.test(text)) {
     return jsonError(
       403,
       "account_flagged",
-      `上游 /v1/messages 返回 403/4100406（账号被风控标记或请求被拒），轻量通道不执行 L0..L5c 文本桥接或重试：${text.slice(0, 300)}`,
+      `上游 /v1/messages 返回 403/4100406（账号被风控标记或请求被拒），轻量通道不执行 L0..L5c 文本桥接或重试：${safeSnippet}`,
     )
   }
   if (V1MSG_SLOT_DOWN.test(text)) {
     return jsonError(
       500,
       "upstream_slot_down",
-      `上游 /v1/messages 槽位「${requestedSlot}」暂时不可用（500/5104002），未重试：${text.slice(0, 300)}`,
+      `上游 /v1/messages 槽位「${requestedSlot}」暂时不可用（500/5104002），未重试：${safeSnippet}`,
     )
   }
   return null
@@ -254,11 +278,15 @@ export function classifyV1MessagesError(status, rawText, requestedSlot) {
  */
 export async function handleV1MessagesLightweight({ creds, originalBody, parsedJson, model, init, thirdPartyHeaderRe }) {
   const meta = v1MessagesModelMeta(model)
+  const effectiveModel = meta?.slot ?? String(model ?? "").trim()
   const hoisted = hoistNonLeadingSystemMessages(parsedJson)
-  const floorBaseBody = hoisted.changed ? JSON.stringify(hoisted.json) : originalBody
-  const floored = applyV1MessagesMaxTokensFloor(floorBaseBody, hoisted.json, meta)
+  const modelNormalized =
+    Boolean(hoisted.json && typeof hoisted.json === "object" && hoisted.json.model !== effectiveModel)
+  const baseJson = modelNormalized ? { ...hoisted.json, model: effectiveModel } : hoisted.json
+  const baseBody = hoisted.changed || modelNormalized ? JSON.stringify(baseJson) : originalBody
+  const floored = applyV1MessagesMaxTokensFloor(baseBody, baseJson, meta)
   const body = floored.body
-  const changed = hoisted.changed || floored.changed
+  const changed = hoisted.changed || modelNormalized || floored.changed
   const byteLength = Buffer.byteLength(body, "utf8")
   if (byteLength > V1_MESSAGES_TRIM_LIMIT_BYTES) {
     return jsonError(
@@ -270,7 +298,7 @@ export async function handleV1MessagesLightweight({ creds, originalBody, parsedJ
 
   let headers
   try {
-    headers = await v1MessagesHeaders(creds, { model })
+    headers = await v1MessagesHeaders(creds, { model: effectiveModel })
   } catch (err) {
     return jsonError(503, "header_unavailable", `请求头构造失败：${err?.message ?? err}`)
   }
@@ -286,13 +314,16 @@ export async function handleV1MessagesLightweight({ creds, originalBody, parsedJ
   if (!response.ok) {
     let text = ""
     try {
-      text = await response.clone().text()
+      text = await response.text()
     } catch {
       /* 按状态码兜底 */
     }
-    const classified = classifyV1MessagesError(response.status, text, model)
+    const classified = classifyV1MessagesError(response.status, text, effectiveModel)
     if (classified) return classified
-    return new Response(text || null, { status: response.status, headers: response.headers })
+    return new Response(text || null, {
+      status: response.status,
+      headers: headersWithoutDecodedBodyMeta(response.headers),
+    })
   }
 
   const ct = response.headers.get("content-type") ?? ""
@@ -303,16 +334,22 @@ export async function handleV1MessagesLightweight({ creds, originalBody, parsedJ
     response.headers.get("x-model") ||
     ""
 
-  // 流式 SSE 原样透出，绝不在 fetch 里读干流（AGENTS 坑 8）
+  // 流式 SSE 原样透出，绝不在 fetch 里读干流（AGENTS 坑 8）；同步校正路由头与防冒充 marvis-actual-model
   if (/event-stream/i.test(ct)) {
+    const routed = resolveTruthfulModel("", headerModel, effectiveModel)
     const outHeaders = new Headers(response.headers)
     outHeaders.set("x-marvis-channel", "v1/messages-lightweight")
+    outHeaders.set("x-marvis-routed-model", routed)
+    if (outHeaders.has("marvis-actual-model")) outHeaders.set("marvis-actual-model", routed)
     return new Response(response.body, { status: response.status, headers: outHeaders })
   }
   if (/text\/plain/i.test(ct) && parsedJson?.stream === true && response.body) {
+    const routed = resolveTruthfulModel("", headerModel, effectiveModel)
     const outHeaders = new Headers(response.headers)
     outHeaders.set("content-type", "text/event-stream; charset=utf-8")
     outHeaders.set("x-marvis-channel", "v1/messages-lightweight")
+    outHeaders.set("x-marvis-routed-model", routed)
+    if (outHeaders.has("marvis-actual-model")) outHeaders.set("marvis-actual-model", routed)
     return new Response(response.body, { status: response.status, headers: outHeaders })
   }
 
@@ -324,12 +361,29 @@ export async function handleV1MessagesLightweight({ creds, originalBody, parsedJ
     try {
       data = JSON.parse(raw)
     } catch {
-      return new Response(raw, { status: response.status, headers: response.headers })
+      return new Response(raw, {
+        status: response.status,
+        headers: headersWithoutDecodedBodyMeta(response.headers),
+      })
     }
-    const normalized = normalizeV1MessagesJsonPayload(data, model, headerModel)
-    const outHeaders = new Headers(response.headers)
-    outHeaders.delete("content-length")
-    outHeaders.delete("content-encoding")
+    if (
+      data &&
+      typeof data === "object" &&
+      !Array.isArray(data) &&
+      data.code != null &&
+      data.code !== 0 &&
+      !Array.isArray(data.choices)
+    ) {
+      const classified = classifyV1MessagesError(response.status, raw, effectiveModel)
+      if (classified) return classified
+      return jsonError(
+        502,
+        "upstream_error",
+        `上游 /v1/messages 返回异常业务码（code=${redactDiagnosticText(String(data.code), 32)}）：${redactDiagnosticText(raw, 240)}`,
+      )
+    }
+    const normalized = normalizeV1MessagesJsonPayload(data, effectiveModel, headerModel)
+    const outHeaders = headersWithoutDecodedBodyMeta(response.headers)
     outHeaders.set("content-type", "application/json")
     outHeaders.set("x-marvis-channel", "v1/messages-lightweight")
     if (normalized && typeof normalized.model === "string") {
